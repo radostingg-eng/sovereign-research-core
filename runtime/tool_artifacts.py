@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from .profile_paths import profile_root
+from .schema_versions import CAPTURE_HOST_INPUT_VERSIONS
 
 ARTIFACT_SCHEMA_VERSION = 1
 CAPTURE_SCHEMA_VERSIONS = frozenset({1, 2})
@@ -31,16 +32,19 @@ CAPTURE_REPRESENTATIONS = frozenset({
     "canonical_response",
     "redacted_canonical_response",
     "host_summary_no_response",
+    "host_attestation_response",
 })
 CAPTURE_ORIGINS = frozenset({
     "direct_connector_response",
     "host_transcribed_response",
     "host_summary",
+    "host_attestation",
 })
 RECONSTRUCTION_STATUSES = frozenset({
     "exact_response",
     "bounded_source_excerpt",
     "locator_only",
+    "host_attestation_exact",
 })
 REDACTION_CATEGORIES = frozenset({
     "credential",
@@ -130,8 +134,10 @@ _ARTIFACT_REF = re.compile(
     r"^profile://([0-9a-f]{16})/tool-artifacts/sha256/"
     r"([0-9a-f]{2})/([0-9a-f]{64})\.json$"
 )
+# Token prefixes must start a token: "risk-premium-20261025..." contains
+# "sk-" + 16 chars and was refused as an API key (earningsgapmechanics1).
 _CREDENTIAL_VALUE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|"
+    r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|"
     r"AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\."
     r"[A-Za-z0-9_-]+)"
 )
@@ -400,6 +406,11 @@ def validate_capture(
                 "bounded_source_excerpt", "locator_only",
             }:
                 errors.append("capture_host_summary_reconstruction")
+        elif result_origin == "host_attestation":
+            if capture_origin != "host_attestation":
+                errors.append("capture_attestation_origin")
+            if reconstruction != "host_attestation_exact":
+                errors.append("capture_attestation_reconstruction")
         elif capture_origin not in {
             "direct_connector_response",
             "host_transcribed_response",
@@ -453,6 +464,13 @@ def validate_capture(
             errors.append("capture_host_summary_representation")
         if redactions:
             errors.append("capture_host_summary_redactions")
+        return sorted(set(errors))
+
+    if result_origin == "host_attestation":
+        if representation != "host_attestation_response":
+            errors.append("capture_attestation_representation")
+        if redactions:
+            errors.append("capture_attestation_redactions")
         return sorted(set(errors))
 
     if representation == "host_summary_no_response":
@@ -522,7 +540,7 @@ def build_artifact_specs(
     *,
     records: Sequence[Mapping[str, Any]],
 ) -> dict[tuple[str, int, int], dict[str, Any]]:
-    if data.get("host_input_schema_version") != 4:
+    if data.get("host_input_schema_version") not in CAPTURE_HOST_INPUT_VERSIONS:
         return {}
     namespace = profile_namespace(records)
     specs: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -648,7 +666,7 @@ def verify_artifact_records(
         and isinstance((payload := record.get("payload")), Mapping)
         and isinstance(payload.get("host_input_schema_version"), int)
         and not isinstance(payload.get("host_input_schema_version"), bool)
-        and payload.get("host_input_schema_version") == 4
+        and payload.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS
         and str(payload.get("cycle_id", "")).strip()
     }
     provenance_by_id = {
@@ -702,9 +720,11 @@ def verify_artifact_records(
                 continue
             ref = row.get("artifact_ref")
             origin = row.get("result_origin")
-            if origin == "host_summary":
+            # Neither a host summary nor a value-free account attestation
+            # carries a raw response, so neither has an artifact to verify.
+            if origin in ("host_summary", "host_attestation"):
                 if ref is not None or row.get("artifact_byte_length") != 0:
-                    errors.append(f"{prefix}:host_summary_has_artifact")
+                    errors.append(f"{prefix}:{origin}_has_artifact")
                 continue
             if not isinstance(ref, str):
                 errors.append(f"{prefix}:artifact_ref_missing")
@@ -735,7 +755,70 @@ def verify_artifact_records(
             else:
                 if canonical_json_bytes(parsed) != content:
                     errors.append(f"{prefix}:artifact_not_canonical_json")
+    errors.extend(_verify_resolver_artifacts(
+        records,
+        namespace=namespace,
+        profile_root=root,
+    ))
     return sorted(set(errors))
+
+
+def _verify_resolver_artifacts(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    namespace: str,
+    profile_root: Path,
+) -> list[str]:
+    """Every Mac forecast resolver outcome must cite intact raw source
+    responses (#416 Phase 2a); replay reads the artifacts, never the
+    network. Only ``source_not_found`` (SEC 404) has no response to cite."""
+    errors = []
+    for record in records:
+        payload = record.get("payload")
+        if (
+            record.get("record_type") != "forecast_outcome"
+            or not isinstance(payload, Mapping)
+            or payload.get("provenance") != "mac_resolver"
+        ):
+            continue
+        prefix = str(record.get("record_id", ""))
+        for ref_key, sha_key, size_key, label, required in (
+            (
+                "artifact_ref", "artifact_sha256", "artifact_byte_length",
+                "artifact", payload.get("status") != "source_not_found",
+            ),
+            (
+                "submissions_artifact_ref", "submissions_artifact_sha256",
+                "submissions_artifact_byte_length", "submissions_artifact",
+                False,
+            ),
+        ):
+            ref = payload.get(ref_key)
+            if ref is None and not required:
+                continue
+            if not isinstance(ref, str):
+                errors.append(f"{prefix}:{label}_ref_missing")
+                continue
+            resolved = _path_from_ref(
+                ref,
+                namespace=namespace,
+                profile_root=profile_root,
+            )
+            if resolved is None:
+                errors.append(f"{prefix}:{label}_ref_invalid")
+                continue
+            path, digest = resolved
+            if not path.is_file():
+                errors.append(f"{prefix}:{label}_missing")
+                continue
+            content = path.read_bytes()
+            if content_sha256(content) != digest:
+                errors.append(f"{prefix}:{label}_hash_mismatch")
+            if payload.get(sha_key) != digest:
+                errors.append(f"{prefix}:{label}_sha256_mismatch")
+            if payload.get(size_key) != len(content):
+                errors.append(f"{prefix}:{label}_size_mismatch")
+    return errors
 
 
 def main() -> int:

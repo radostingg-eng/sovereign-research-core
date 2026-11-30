@@ -1,0 +1,548 @@
+{
+ "2026-10-29T12:00:00+00:00": {
+  "stage_fields": [
+   "blockers",
+   "confidence",
+   "evidence_status",
+   "next_actions",
+   "observations",
+   "status",
+   "tools_used"
+  ],
+  "stage_formats": {
+   "stage_outputs": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "failed",
+     "skipped"
+    ],
+    "completed_aliases": [
+     "degraded",
+     "in_progress",
+     "incomplete",
+     "partial"
+    ]
+   },
+   "stage_status": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "skipped"
+    ],
+    "aliases": {
+     "skipped_with_reason": "skipped"
+    },
+    "allowed_after": "2026-10-31T00:00:00Z"
+   }
+  },
+  "call_fields": [
+   "tool_call_id",
+   "kind",
+   "tool",
+   "action",
+   "arguments",
+   "result",
+   "observed_at"
+  ],
+  "capture_origins": [
+   "direct_connector_response",
+   "host_attestation",
+   "host_summary",
+   "host_transcribed_response"
+  ],
+  "capture_aliases": {
+   "host_summary_no_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search_result": "host_summary",
+   "external_search": "host_summary",
+   "web_search": "host_summary",
+   "search_result": "host_summary",
+   "direct_web_search": "host_summary",
+   "direct_web_response": "host_summary",
+   "direct_web_result": "host_summary",
+   "web_result_summary": "host_summary",
+   "direct_file_analysis": "host_transcribed_response"
+  },
+  "result_origin_aliases": {
+   "web_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search": "host_summary"
+  },
+  "canonical_result_lines": {
+   "max_chars": 20000,
+   "indent": 2,
+   "ensure_ascii": true,
+   "connector_text_key": "text",
+   "depths": {
+    "evidence": 4,
+    "research": 5,
+    "scout": 7
+   }
+  },
+  "top_level": {
+   "semantic_input_schema_version": "number",
+   "cycle_id": "string",
+   "as_of": "string",
+   "source": "string",
+   "order_submission_used": "boolean",
+   "snapshot": "object",
+   "market_sessions": "object",
+   "evidence_calls": "array",
+   "market_scout_report": "object",
+   "research_agenda": "object",
+   "research": "array",
+   "findings": "array",
+   "decision": "object",
+   "stage_outputs": "object",
+   "learning_stage_dispositions": "array",
+   "order_instructions": "array"
+  },
+  "patterns": {
+   "semantic_input_schema_version": "^1$",
+   "cycle_id": "^cycle-\\S",
+   "as_of": "T\\d\\d:\\d\\d.*(Z|[+-]\\d\\d:\\d\\d)$",
+   "source": "^ibkr$",
+   "order_submission_used": "^false$"
+  },
+  "full_review_only": [
+   "learning_stage_dispositions",
+   "market_scout_report",
+   "order_instructions",
+   "research_agenda",
+   "stage_outputs"
+  ],
+  "producers": [
+   "account_orders",
+   "account_trades",
+   "market_sessions",
+   "portfolio",
+   "saved_instructions"
+  ],
+  "stages": [
+   "portfolio",
+   "market_scout",
+   "research_director",
+   "memory_retrieval",
+   "evidence_arbitration",
+   "portfolio_fit",
+   "counterfactual",
+   "adversarial",
+   "governance_review",
+   "decision",
+   "learning_audit",
+   "meta_research",
+   "self_improvement"
+  ],
+  "stage_dependencies": {
+   "portfolio": [],
+   "market_scout": [
+    "portfolio"
+   ],
+   "research_director": [
+    "market_scout"
+   ],
+   "memory_retrieval": [
+    "research_director"
+   ],
+   "evidence_arbitration": [
+    "memory_retrieval"
+   ],
+   "portfolio_fit": [
+    "evidence_arbitration"
+   ],
+   "counterfactual": [
+    "portfolio_fit"
+   ],
+   "adversarial": [
+    "counterfactual"
+   ],
+   "governance_review": [
+    "adversarial"
+   ],
+   "decision": [
+    "governance_review"
+   ],
+   "learning_audit": [
+    "decision"
+   ],
+   "meta_research": [
+    "learning_audit"
+   ],
+   "self_improvement": [
+    "meta_research"
+   ]
+  },
+  "specialist_dependencies": [
+   "memory_retrieval"
+  ],
+  "stage_anchors": [
+   "host_work"
+  ],
+  "host_work_evidence": [
+   "stage:decision",
+   "stage:host_work",
+   "stage:portfolio"
+  ]
+ },
+ "2026-11-04T00:00:00+00:00": {
+  "stage_fields": [
+   "blockers",
+   "confidence",
+   "evidence_status",
+   "next_actions",
+   "observations",
+   "status",
+   "tools_used"
+  ],
+  "stage_formats": {
+   "stage_outputs": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "failed",
+     "skipped"
+    ],
+    "completed_aliases": [
+     "degraded",
+     "in_progress",
+     "incomplete",
+     "partial"
+    ]
+   },
+   "stage_status": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "skipped"
+    ],
+    "aliases": {
+     "skipped_with_reason": "skipped"
+    },
+    "allowed_after": "2026-10-31T00:00:00Z"
+   }
+  },
+  "call_fields": [
+   "tool_call_id",
+   "kind",
+   "tool",
+   "action",
+   "arguments",
+   "result",
+   "observed_at"
+  ],
+  "capture_origins": [
+   "direct_connector_response",
+   "host_attestation",
+   "host_summary",
+   "host_transcribed_response"
+  ],
+  "capture_aliases": {
+   "host_summary_no_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search_result": "host_summary",
+   "external_search": "host_summary",
+   "web_search": "host_summary",
+   "search_result": "host_summary",
+   "direct_web_search": "host_summary",
+   "direct_web_response": "host_summary",
+   "direct_web_result": "host_summary",
+   "web_result_summary": "host_summary",
+   "direct_file_analysis": "host_transcribed_response"
+  },
+  "result_origin_aliases": {
+   "web_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search": "host_summary"
+  },
+  "canonical_result_lines": {
+   "max_chars": 20000,
+   "indent": 2,
+   "ensure_ascii": true,
+   "connector_text_key": "text",
+   "depths": {
+    "evidence": 4,
+    "research": 5,
+    "scout": 7
+   }
+  },
+  "top_level": {
+   "semantic_input_schema_version": "number",
+   "cycle_id": "string",
+   "as_of": "string",
+   "source": "string",
+   "order_submission_used": "boolean",
+   "snapshot": "object",
+   "market_sessions": "object",
+   "evidence_calls": "array",
+   "research": "array",
+   "findings": "array",
+   "decision": "object",
+   "stage_outputs": "object",
+   "order_instructions": "array"
+  },
+  "patterns": {
+   "semantic_input_schema_version": "^1$",
+   "cycle_id": "^cycle-\\S",
+   "as_of": "T\\d\\d:\\d\\d.*(Z|[+-]\\d\\d:\\d\\d)$",
+   "source": "^ibkr$",
+   "order_submission_used": "^false$"
+  },
+  "full_review_only": [
+   "order_instructions",
+   "stage_outputs"
+  ],
+  "producers": [
+   "account_orders",
+   "account_trades",
+   "market_sessions",
+   "portfolio",
+   "saved_instructions"
+  ],
+  "stages": [
+   "portfolio",
+   "market_scout",
+   "research_director",
+   "memory_retrieval",
+   "evidence_arbitration",
+   "portfolio_fit",
+   "counterfactual",
+   "adversarial",
+   "governance_review",
+   "decision",
+   "learning_audit",
+   "meta_research",
+   "self_improvement"
+  ],
+  "stage_dependencies": {
+   "portfolio": [],
+   "market_scout": [
+    "portfolio"
+   ],
+   "research_director": [
+    "market_scout"
+   ],
+   "memory_retrieval": [
+    "research_director"
+   ],
+   "evidence_arbitration": [
+    "memory_retrieval"
+   ],
+   "portfolio_fit": [
+    "evidence_arbitration"
+   ],
+   "counterfactual": [
+    "portfolio_fit"
+   ],
+   "adversarial": [
+    "counterfactual"
+   ],
+   "governance_review": [
+    "adversarial"
+   ],
+   "decision": [
+    "governance_review"
+   ],
+   "learning_audit": [
+    "decision"
+   ],
+   "meta_research": [
+    "learning_audit"
+   ],
+   "self_improvement": [
+    "meta_research"
+   ]
+  },
+  "specialist_dependencies": [
+   "memory_retrieval"
+  ],
+  "stage_anchors": [
+   "host_work"
+  ],
+  "host_work_evidence": [
+   "stage:decision",
+   "stage:host_work",
+   "stage:portfolio"
+  ]
+ },
+ "2026-11-04T00:00:00+00:00 compact_stage_status": {
+  "stage_fields": [
+   "blockers",
+   "confidence",
+   "evidence_status",
+   "next_actions",
+   "observations",
+   "status",
+   "tools_used"
+  ],
+  "stage_formats": {
+   "stage_outputs": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "failed",
+     "skipped"
+    ],
+    "completed_aliases": [
+     "degraded",
+     "in_progress",
+     "incomplete",
+     "partial"
+    ]
+   },
+   "stage_status": {
+    "statuses": [
+     "blocked",
+     "completed",
+     "skipped"
+    ],
+    "aliases": {
+     "skipped_with_reason": "skipped"
+    },
+    "allowed_after": "2026-10-31T00:00:00Z"
+   }
+  },
+  "call_fields": [
+   "tool_call_id",
+   "kind",
+   "tool",
+   "action",
+   "arguments",
+   "result",
+   "observed_at"
+  ],
+  "capture_origins": [
+   "direct_connector_response",
+   "host_attestation",
+   "host_summary",
+   "host_transcribed_response"
+  ],
+  "capture_aliases": {
+   "host_summary_no_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search_result": "host_summary",
+   "external_search": "host_summary",
+   "web_search": "host_summary",
+   "search_result": "host_summary",
+   "direct_web_search": "host_summary",
+   "direct_web_response": "host_summary",
+   "direct_web_result": "host_summary",
+   "web_result_summary": "host_summary",
+   "direct_file_analysis": "host_transcribed_response"
+  },
+  "result_origin_aliases": {
+   "web_response": "host_summary",
+   "web_source": "host_summary",
+   "web_search": "host_summary"
+  },
+  "canonical_result_lines": {
+   "max_chars": 20000,
+   "indent": 2,
+   "ensure_ascii": true,
+   "connector_text_key": "text",
+   "depths": {
+    "evidence": 4,
+    "research": 5,
+    "scout": 7
+   }
+  },
+  "top_level": {
+   "semantic_input_schema_version": "number",
+   "cycle_id": "string",
+   "as_of": "string",
+   "source": "string",
+   "order_submission_used": "boolean",
+   "snapshot": "object",
+   "market_sessions": "object",
+   "evidence_calls": "array",
+   "research": "array",
+   "findings": "array",
+   "decision": "object",
+   "stage_status": "array",
+   "order_instructions": "array"
+  },
+  "patterns": {
+   "semantic_input_schema_version": "^1$",
+   "cycle_id": "^cycle-\\S",
+   "as_of": "T\\d\\d:\\d\\d.*(Z|[+-]\\d\\d:\\d\\d)$",
+   "source": "^ibkr$",
+   "order_submission_used": "^false$"
+  },
+  "full_review_only": [
+   "order_instructions",
+   "stage_status"
+  ],
+  "producers": [
+   "account_orders",
+   "account_trades",
+   "market_sessions",
+   "portfolio",
+   "saved_instructions"
+  ],
+  "stages": [
+   "portfolio",
+   "market_scout",
+   "research_director",
+   "memory_retrieval",
+   "evidence_arbitration",
+   "portfolio_fit",
+   "counterfactual",
+   "adversarial",
+   "governance_review",
+   "decision",
+   "learning_audit",
+   "meta_research",
+   "self_improvement"
+  ],
+  "stage_dependencies": {
+   "portfolio": [],
+   "market_scout": [
+    "portfolio"
+   ],
+   "research_director": [
+    "market_scout"
+   ],
+   "memory_retrieval": [
+    "research_director"
+   ],
+   "evidence_arbitration": [
+    "memory_retrieval"
+   ],
+   "portfolio_fit": [
+    "evidence_arbitration"
+   ],
+   "counterfactual": [
+    "portfolio_fit"
+   ],
+   "adversarial": [
+    "counterfactual"
+   ],
+   "governance_review": [
+    "adversarial"
+   ],
+   "decision": [
+    "governance_review"
+   ],
+   "learning_audit": [
+    "decision"
+   ],
+   "meta_research": [
+    "learning_audit"
+   ],
+   "self_improvement": [
+    "meta_research"
+   ]
+  },
+  "specialist_dependencies": [
+   "memory_retrieval"
+  ],
+  "stage_anchors": [
+   "host_work"
+  ],
+  "host_work_evidence": [
+   "stage:decision",
+   "stage:host_work",
+   "stage:portfolio"
+  ]
+ }
+}

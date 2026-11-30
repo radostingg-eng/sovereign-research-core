@@ -119,6 +119,13 @@ def append_prior_inventory(journal):
 
 
 class ToolProbationValidationTests(unittest.TestCase):
+    def test_focused_schema_validates_observed_tool_assessment(self):
+        data = probation_input()
+        data["host_input_schema_version"] = 5
+        self.assertEqual(validate_tool_probations(
+            data["tool_probations"], data=data, records=prior_inventory_records(),
+        ), [])
+
     def test_read_probe_is_bound_to_finalized_inventory_and_call(self):
         data = probation_input()
 

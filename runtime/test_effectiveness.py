@@ -20,10 +20,10 @@ class ExAnteSnapshotFreezeTests(unittest.TestCase):
     """
 
     def test_mutating_the_source_portfolio_does_not_change_the_snapshot(self):
-        portfolio = {"positions": {"MSFT": 100}}
+        portfolio = {"positions": {"QZXX": 100}}
         snapshot = build_ex_ante_snapshot(portfolio=portfolio, evidence=[{"id": "e1"}])
-        portfolio["positions"]["AAPL"] = 50
-        self.assertNotIn("AAPL", str(snapshot))
+        portfolio["positions"]["QXYZ"] = 50
+        self.assertNotIn("QXYZ", str(snapshot))
 
     def test_mutating_source_evidence_does_not_change_the_snapshot(self):
         evidence = [{"id": "e1", "claims": ["a"]}]
@@ -40,9 +40,9 @@ class ExAnteSnapshotFreezeTests(unittest.TestCase):
     def test_the_snapshot_still_hashes_to_its_stored_value_afterwards(self):
         # The load-bearing one. A snapshot whose content drifts away from
         # its own hash is worse than no snapshot: it looks verified.
-        portfolio = {"positions": {"MSFT": 100}}
+        portfolio = {"positions": {"QZXX": 100}}
         snapshot = build_ex_ante_snapshot(portfolio=portfolio, evidence=[])
-        portfolio["positions"]["AAPL"] = 50
+        portfolio["positions"]["QXYZ"] = 50
         self.assertEqual(verify_snapshot_integrity(snapshot), [])
 
 
@@ -50,7 +50,7 @@ class SnapshotIntegrityTests(unittest.TestCase):
     """Freezing is only meaningful if something checks."""
 
     def snapshot(self):
-        return build_ex_ante_snapshot(portfolio={"positions": {"MSFT": 100}},
+        return build_ex_ante_snapshot(portfolio={"positions": {"QZXX": 100}},
                                       evidence=[{"id": "e1"}])
 
     def test_an_untouched_snapshot_verifies(self):
@@ -126,6 +126,77 @@ class MeasuredRequiresAMeasurementTests(unittest.TestCase):
         result = evaluate_decision(decision=self.DECISION, outcome=self.BARE)
         self.assertTrue(result.attribution_complete)
 
+    def test_boolean_realized_value_cannot_create_opportunity_regret(self):
+        outcome = {**self.BARE, "realized_value": True}
+        alternatives = [{
+            "decision_id": "d1",
+            "candidate_id": "alt-1",
+            "feasible_as_of": True,
+            "as_of": "2026-01-01T00:00:00Z",
+            "realized_value": 2.0,
+        }]
+        result = evaluate_decision(
+            decision=self.DECISION,
+            outcome=outcome,
+            alternatives=alternatives,
+        )
+        self.assertIsNone(result.opportunity_regret)
+        self.assertEqual(result.status, "attributed_unmeasured")
+
+    def test_missing_alternative_as_of_is_rejected_for_comparison(self):
+        outcome = {**self.BARE, "realized_value": 1.0}
+        alternatives = [{
+            "decision_id": "d1",
+            "candidate_id": "unverifiable-alt",
+            "feasible_as_of": True,
+            "realized_value": 10.0,
+        }]
+        result = evaluate_decision(
+            decision=self.DECISION,
+            outcome=outcome,
+            alternatives=alternatives,
+        )
+        self.assertIn("alternative_as_of_required:unverifiable-alt", result.blockers)
+        self.assertIsNone(result.opportunity_regret)
+        self.assertEqual(result.status, "blocked")
+
+    def test_future_alternative_is_rejected_for_comparison(self):
+        outcome = {**self.BARE, "realized_value": 1.0}
+        alternatives = [{
+            "decision_id": "d1",
+            "candidate_id": "future-alt",
+            "feasible_as_of": True,
+            "as_of": "2026-01-02T00:00:00Z",
+            "realized_value": 10.0,
+        }]
+        result = evaluate_decision(
+            decision=self.DECISION,
+            outcome=outcome,
+            alternatives=alternatives,
+        )
+        self.assertIn("alternative_future_candidate:future-alt", result.blockers)
+        self.assertEqual(result.opportunity_regret, None)
+        self.assertEqual(result.status, "blocked")
+
+    def test_alternative_for_another_decision_is_not_compared(self):
+        outcome = {**self.BARE, "realized_value": 1.0}
+        alternatives = [{
+            "decision_id": "different-decision",
+            "candidate_id": "other-alt",
+            "feasible_as_of": True,
+            "as_of": "2026-01-01T00:00:00Z",
+            "realized_value": 10.0,
+        }]
+        result = evaluate_decision(
+            decision=self.DECISION,
+            outcome=outcome,
+            alternatives=alternatives,
+        )
+        self.assertIn("alternative_points_to_different_decision", result.blockers)
+        self.assertIsNone(result.opportunity_regret)
+        self.assertEqual(result.status, "blocked")
+
+
 
 class HostCalibrationRequestsTests(unittest.TestCase):
     def test_calibration_is_computed_without_changing_weights(self):
@@ -152,3 +223,14 @@ class HostCalibrationRequestsTests(unittest.TestCase):
         }])[0]
         self.assertEqual(result["summary"]["status"], "sample_gate_met")
         self.assertNotEqual(result["summary"]["status"], "learned")
+
+    def test_boolean_probability_and_outcome_are_not_calibration_samples(self):
+        result = evaluate_calibration_requests([{
+            "observations": [
+                {"probability": True, "outcome": 1},
+                {"probability": 0.8, "outcome": False},
+            ],
+            "min_samples": 1,
+        }])[0]
+        self.assertEqual(result["summary"]["n"], 0)
+        self.assertEqual(result["summary"]["status"], "insufficient_data")

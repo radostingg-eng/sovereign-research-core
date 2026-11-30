@@ -26,6 +26,7 @@ from .portfolio import (
     assignment_ledger, normalize_currency, normalized_assignment_total,
     risk_capacity, scenario_stress,
 )
+from .derivative_risk import evaluate_derivative_expression
 
 
 def reconcile_portfolio(snapshot: dict[str, Any], positions: Iterable[dict[str, Any]],
@@ -75,7 +76,25 @@ def candidate_gate(candidate: dict[str, Any], portfolio: dict[str, Any]) -> tupl
         blockers.append("evidence_not_verified")
     if portfolio.get("capacity", {}).get("assignment_to_nav") is None:
         blockers.append("assignment_capacity_unknown")
-    return not blockers, blockers
+
+    instrument_type = str(candidate.get("instrument_type", "")).upper()
+    if instrument_type in {"OPT", "FOP"}:
+        evidence = candidate.get("derivative_evidence")
+        if not isinstance(evidence, Mapping):
+            blockers.append("derivative_evidence_required")
+        else:
+            result = evaluate_derivative_expression(evidence)
+            if not result.get("valid"):
+                blockers.extend(
+                    f"derivative:{problem}"
+                    for problem in result.get("problems", [])
+                )
+            elif not result.get("ready"):
+                blockers.extend(
+                    f"derivative:{blocker}"
+                    for blocker in result.get("blockers", [])
+                )
+    return not blockers, sorted(set(blockers))
 
 
 def evaluate_candidate_readiness(

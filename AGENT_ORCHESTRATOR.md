@@ -36,6 +36,13 @@ schedule, determines the mix.
 
 ## Fixed sequence
 
+This sequence describes full review, not every hourly wake. A focused
+schema-5 work session instead records the host's actual job and next step,
+alongside fresh account evidence and its `wait`, `researching` or `blocked`
+decision. No omitted review or learning stage is reported as performed.
+The host chooses whether to continue, change focus or perform full review;
+there is no deterministic hourly rotation.
+
 1. **Portfolio Agent** - refresh IBKR and build the exposure map, including assignment, covered-call caps, cash/margin, concentration and drawdown.
 2. **Market Scout** - spend the host-chosen discovery budget on current source-backed scans, emit zero or more stable opportunity identities, and disclose any budget variance.
 3. **Research Director Agent** - read Scout candidates plus GitHub state/audit, identify the highest-value questions and choose research capabilities/tools.

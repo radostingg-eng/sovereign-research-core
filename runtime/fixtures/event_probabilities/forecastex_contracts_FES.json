@@ -1,0 +1,14 @@
+{
+ "statusCode": 200,
+ "headers": {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token",
+  "Access-Control-Allow-Credentials": "true",
+  "Content-Type": "application/json"
+ },
+ "body": {
+  "data": "[{\"contract_id\": \"FES_123126_7600\", \"product_id\": \"FES\", \"category\": \"Financial Markets\", \"event_display_name\": \"S&P 500 futures price on December 31, 2026\", \"question\": \"Will Mar-27 S&P 500 Index Futures settle above $7,600 on December 31 2026?\", \"expiration_date\": \"2027-01-04T10:00:00\", \"last_trade_date\": \"2027-01-03T15:00:00\", \"payout_date\": \"2027-01-04T13:00:00\", \"open_interest\": 62610, \"exchange_spec_url\": \"https://data.forecastex.com/regulatory/FESTermsandConditions.pdf\", \"last_yes_price\": 0.77, \"last_no_price\": 0.23}, {\"contract_id\": \"FES_123126_6000\", \"product_id\": \"FES\", \"category\": \"Financial Markets\", \"event_display_name\": \"S&P 500 futures price on December 31, 2026\", \"question\": \"Will Mar-27 S&P 500 Index Futures settle above $6,000 on December 31 2026?\", \"expiration_date\": \"2027-01-04T10:00:00\", \"last_trade_date\": \"2027-01-03T15:00:00\", \"payout_date\": \"2027-01-04T13:00:00\", \"open_interest\": 48780, \"exchange_spec_url\": \"https://data.forecastex.com/regulatory/FESTermsandConditions.pdf\", \"last_yes_price\": 0.96, \"last_no_price\": 0.04}, {\"contract_id\": \"FES_123126_8400\", \"product_id\": \"FES\", \"category\": \"Financial Markets\", \"event_display_name\": \"S&P 500 futures price on December 31, 2026\", \"question\": \"Will Mar-27 S&P 500 Index Futures settle above $8,400 on December 31 2026?\", \"expiration_date\": \"2027-01-04T10:00:00\", \"last_trade_date\": \"2027-01-03T15:00:00\", \"payout_date\": \"2027-01-04T13:00:00\", \"open_interest\": 22701, \"exchange_spec_url\": \"https://data.forecastex.com/regulatory/FESTermsandConditions.pdf\", \"last_yes_price\": 0.22, \"last_no_price\": 0.78}, {\"contract_id\": \"FES_123126_8000\", \"product_id\": \"FES\", \"category\": \"Financial Markets\", \"event_display_name\": \"S&P 500 futures price on December 31, 2026\", \"question\": \"Will Mar-27 S&P 500 Index Futures settle above $8,000 on December 31 2026?\", \"expiration_date\": \"2027-01-04T10:00:00\", \"last_trade_date\": \"2027-01-03T15:00:00\", \"payout_date\": \"2027-01-04T13:00:00\", \"open_interest\": 11595, \"exchange_spec_url\": \"https://data.forecastex.com/regulatory/FESTermsandConditions.pdf\", \"last_yes_price\": 0.44, \"last_no_price\": 0.56}]",
+  "next_page": null,
+  "total_pages": 1
+ }
+}

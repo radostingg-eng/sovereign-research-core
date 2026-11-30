@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlparse
 
+from .schema_versions import CAPTURE_HOST_INPUT_VERSIONS
 from .tool_artifacts import (
     MAX_ARTIFACT_BYTES,
     canonical_json_bytes,
@@ -46,7 +47,9 @@ WEB_SOURCE_V2_FIELDS = WEB_SOURCE_FIELDS | {
     "excerpt_sha256",
     "reconstruction_status",
 }
-RESULT_ORIGINS = frozenset({"connector_response", "host_summary"})
+RESULT_ORIGINS = frozenset({
+    "connector_response", "host_summary", "host_attestation",
+})
 TOOL_PROVENANCE_INDEX_SCHEMA_VERSION = 2
 SUPPORTED_TOOL_PROVENANCE_INDEX_SCHEMA_VERSIONS = frozenset({2})
 EXPLICIT_TOOL_CALL_ID_WRITER_FROM = datetime(
@@ -112,7 +115,7 @@ def result_hash_for_call(
     """Hash one result using the storage contract for its writer era."""
     provenance = call.get("provenance")
     if (
-        data.get("host_input_schema_version") == 4
+        data.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS
         and isinstance(provenance, Mapping)
         and provenance.get("result_origin") == "connector_response"
     ):
@@ -121,13 +124,13 @@ def result_hash_for_call(
 
 
 def machine_witnessed(row: Mapping[str, Any]) -> bool:
-    return (
-        row.get("result_origin") == "connector_response"
-        and row.get("capture_origin") in {
-            None,
-            "direct_connector_response",
-        }
-    )
+    origin = row.get("result_origin")
+    capture_origin = row.get("capture_origin")
+    if origin == "connector_response":
+        return capture_origin in {None, "direct_connector_response"}
+    if origin == "host_attestation":
+        return capture_origin in {None, "host_attestation"}
+    return False
 
 
 def validate_tool_call_id_consistency(
@@ -168,12 +171,12 @@ def validate_tool_call_provenance(
         return ["provenance_missing"]
     expected_provenance = (
         V4_PROVENANCE_FIELDS
-        if schema_version == 4
+        if schema_version in CAPTURE_HOST_INPUT_VERSIONS
         else PROVENANCE_FIELDS
     )
     if set(provenance) - expected_provenance:
         problems.append("provenance_unexpected_fields")
-    if schema_version == 4 and set(provenance) != expected_provenance:
+    if schema_version in CAPTURE_HOST_INPUT_VERSIONS and set(provenance) != expected_provenance:
         problems.append("provenance_v4_fields")
     origin = provenance.get("result_origin")
     if origin not in RESULT_ORIGINS:
@@ -195,11 +198,12 @@ def validate_tool_call_provenance(
         if abs(observed - cycle_time) > OBSERVATION_WINDOW:
             problems.append("observed_at_outside_cycle_window")
     if (
-        schema_version == 4
+        schema_version in CAPTURE_HOST_INPUT_VERSIONS
         and observed is not None
-        and observed > (validation_now or datetime.now(timezone.utc))
     ):
-        problems.append("observed_at_in_future")
+        now = validation_now or datetime.now(timezone.utc)
+        if observed > now and (cycle_time is None or observed > cycle_time):
+            problems.append("observed_at_in_future")
 
     refs = provenance.get("source_refs")
     stable_locator_found = False
@@ -253,12 +257,15 @@ def validate_tool_call_provenance(
     elif origin == "connector_response":
         if not isinstance(result, (Mapping, list)) and not stable_locator_found:
             problems.append("scalar_connector_stable_ref_required")
+    elif origin == "host_attestation":
+        if not isinstance(result, Mapping):
+            problems.append("attestation_result_not_object")
     try:
         canonical_result_hash(result)
     except (TypeError, ValueError):
         problems.append("result_not_canonical_json")
 
-    if schema_version == 4:
+    if schema_version in CAPTURE_HOST_INPUT_VERSIONS:
         call_id = call.get("tool_call_id")
         if not isinstance(call_id, str) or not call_id.strip():
             problems.append("tool_call_id_required")
@@ -474,7 +481,7 @@ def build_tool_provenance_index(
             ],
             "result_sha256": result_hash_for_call(data, call),
         }
-        if version == 4:
+        if version in CAPTURE_HOST_INPUT_VERSIONS:
             request = call.get("call")
             capture = provenance.get("capture")
             capture = capture if isinstance(capture, Mapping) else {}
@@ -693,7 +700,13 @@ def _validate_index_payload(payload: Mapping[str, Any]) -> list[Mapping[str, Any
             raise ValueError(f"{prefix}_coordinates")
         if not isinstance(row["tool"], str) or not row["tool"].strip():
             raise ValueError(f"{prefix}_tool")
-        if (
+        # Focused host work (#515) runs research without a specialist
+        # stage, so its research calls carry null (qqqq3, 2026-10-21).
+        focused_research = (
+            row.get("scope") == "research"
+            and row["specialist_stage_id"] is None
+        )
+        if not focused_research and (
             not isinstance(row["specialist_stage_id"], str)
             or not row["specialist_stage_id"].strip()
         ):
@@ -735,6 +748,7 @@ def _validate_index_payload(payload: Mapping[str, Any]) -> list[Mapping[str, Any
                 "canonical_response",
                 "redacted_canonical_response",
                 "host_summary_no_response",
+                "host_attestation_response",
             }:
                 raise ValueError(f"{prefix}_capture_representation")
             for field in (
@@ -783,12 +797,14 @@ def _validate_index_payload(payload: Mapping[str, Any]) -> list[Mapping[str, Any
                 "direct_connector_response",
                 "host_transcribed_response",
                 "host_summary",
+                "host_attestation",
             }:
                 raise ValueError(f"{prefix}_capture_origin")
             if row["reconstruction_status"] not in {
                 "exact_response",
                 "bounded_source_excerpt",
                 "locator_only",
+                "host_attestation_exact",
             }:
                 raise ValueError(f"{prefix}_reconstruction_status")
             for field in (
@@ -1047,6 +1063,7 @@ def latest_tool_provenance(
             "call_count": 0,
             "connector_response_count": 0,
             "host_summary_count": 0,
+            "host_attestation_count": 0,
             "rows": [],
             "not_shown": 0,
             "what_this_means": (
@@ -1133,6 +1150,10 @@ def latest_tool_provenance(
         "host_summary_count": sum(
             1 for row in calls
             if row.get("result_origin") == "host_summary"
+        ),
+        "host_attestation_count": sum(
+            1 for row in calls
+            if row.get("result_origin") == "host_attestation"
         ),
         "rows": rows,
         "evidence_coverage": payload.get("evidence_coverage") or {},

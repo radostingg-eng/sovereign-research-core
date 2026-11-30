@@ -1,0 +1,58 @@
+{
+  "_fixture_note": "Synthetic, not recorded: built from the documented GET /markets schema (https://docs.kalshi.com/api-reference/market/get-markets). kalshi.com is blocked on this Mac's network (Czech Ministry of Finance list of unauthorized internet games, ISP blocking from 2026-10-15), so no live response was captured.",
+  "cursor": "",
+  "markets": [
+    {
+      "ticker": "KXFEDDECISION-26DEC-H0",
+      "event_ticker": "KXFEDDECISION-26DEC",
+      "title": "Fed decision in December 2026?",
+      "yes_sub_title": "Hold rates",
+      "status": "active",
+      "close_time": "2026-12-09T18:55:00Z",
+      "yes_bid_dollars": "0.2100",
+      "yes_ask_dollars": "0.2300",
+      "last_price_dollars": "0.2200",
+      "volume_fp": "152000.00",
+      "open_interest_fp": "98000.00"
+    },
+    {
+      "ticker": "KXFEDDECISION-26DEC-H25",
+      "event_ticker": "KXFEDDECISION-26DEC",
+      "title": "Fed decision in December 2026?",
+      "yes_sub_title": "Hike 25bps",
+      "status": "active",
+      "close_time": "2026-12-09T18:55:00Z",
+      "yes_bid_dollars": "0.7200",
+      "yes_ask_dollars": "0.7500",
+      "last_price_dollars": "0.7400",
+      "volume_fp": "88000.00",
+      "open_interest_fp": "61000.00"
+    },
+    {
+      "ticker": "KXFEDDECISION-26DEC-C25",
+      "event_ticker": "KXFEDDECISION-26DEC",
+      "title": "Fed decision in December 2026?",
+      "yes_sub_title": "Cut 25bps",
+      "status": "active",
+      "close_time": "2026-12-09T18:55:00Z",
+      "yes_bid": 1,
+      "yes_ask": 3,
+      "last_price": 2,
+      "volume": 4000,
+      "open_interest": 2500
+    },
+    {
+      "ticker": "KXFEDDECISION-26DEC-C50",
+      "event_ticker": "KXFEDDECISION-26DEC",
+      "title": "Fed decision in December 2026?",
+      "yes_sub_title": "Cut 50bps or more",
+      "status": "active",
+      "close_time": "2026-12-09T18:55:00Z",
+      "yes_bid_dollars": "0.0000",
+      "yes_ask_dollars": "0.0000",
+      "last_price_dollars": "0.0100",
+      "volume_fp": "300.00",
+      "open_interest_fp": "150.00"
+    }
+  ]
+}

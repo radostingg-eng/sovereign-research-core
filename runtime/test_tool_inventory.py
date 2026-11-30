@@ -246,6 +246,36 @@ class ToolManifestValidationTests(unittest.TestCase):
             digest["full_inventory_command"],
         )
 
+    def test_a_carried_forward_record_is_neither_fresh_nor_observed(self):
+        """Desk validation round 8, L48: the latest record said stale and
+        carried forward 79 times; FEEDBACK said fresh and observed."""
+        fresh = tool_inventory_feedback(
+            inventory_records(report()), journal_path="audit/journal.jsonl")
+        self.assertEqual(
+            (fresh["stale"], fresh["observed_in_latest_cycle"],
+             fresh["carry_forward"]), (False, True, None))
+
+        value = report()
+        value["stale"] = True
+        value["carry_forward"] = {
+            "count": 79, "source_cycle_id": "cycle-synthetic-carry"}
+        digest = tool_inventory_feedback(
+            inventory_records(value), journal_path="audit/journal.jsonl")
+        self.assertEqual(digest["source_record_id"], "tool-inventory:cycle-one")
+        self.assertEqual(digest["cycles_since_observed"], 0)
+        self.assertTrue(digest["stale"])
+        self.assertFalse(digest["observed_in_latest_cycle"])
+        self.assertEqual(digest["carry_forward"], {
+            "count": 79, "source_cycle_id": "cycle-synthetic-carry"})
+
+        value = report()
+        value["stale"] = True
+        digest = tool_inventory_feedback(
+            inventory_records(value), journal_path="audit/journal.jsonl")
+        self.assertEqual(
+            (digest["stale"], digest["observed_in_latest_cycle"],
+             digest["carry_forward"]), (True, True, None))
+
     def test_whole_connector_removal_keeps_every_action_name(self):
         before = report()
         before["connectors"].append({
@@ -318,13 +348,26 @@ class ToolManifestValidationTests(unittest.TestCase):
 
     def test_real_309_action_inventory_projects_below_twenty_kilobytes(self):
         root = profile_root()
-        journal_path = sorted((root / "audit").glob("*.jsonl"))[-1]
+        journal_path = root / "audit" / "2026-09-16-genesis.jsonl"
         from .audit_store import AuditJournal
         records = AuditJournal(journal_path).read()
+        record_id = "tool-inventory:cycle-20260101T000001Z-synthetic1"
+        source_index = next(
+            index for index, record in enumerate(records)
+            if record["record_id"] == record_id
+        )
+        fixture_records = records[:source_index + 1]
 
         digest = tool_inventory_feedback(
-            records, journal_path=journal_path)
+            fixture_records, journal_path=journal_path)
 
+        self.assertEqual(digest["source_record_id"], record_id)
+        self.assertEqual(
+            digest["inventory_sha256"],
+            canonical_inventory_hash(full_inventory_for_record(
+                fixture_records, record_id,
+            )),
+        )
         self.assertEqual(digest["action_count"], 309)
         self.assertLess(
             len(json.dumps(digest, ensure_ascii=False)),

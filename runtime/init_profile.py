@@ -90,6 +90,12 @@ __pycache__/
 *.pyc
 .DS_Store
 runs/SCHEDULE_EVENTS.jsonl.lock
+audit.lock
+
+# The executor's full, unredacted FEEDBACK and NEXT_RUN read models
+# (runtime/feedback_diet.py, runtime/next_run_diet.py). Only the redacted
+# host copies beside them are published.
+host_input/.read_model/
 """
 
 README_TEMPLATE = """# Sovereign Research profile
@@ -175,13 +181,10 @@ def _merge_gitignore(existing: str = "") -> str:
         for line in existing.splitlines()
         if line.strip() not in removed
     ]
+    # One rule set: a repaired profile ignores exactly what a new one does.
     required = [
-        "var/",
-        ".core/",
-        "__pycache__/",
-        "*.pyc",
-        ".DS_Store",
-        "runs/SCHEDULE_EVENTS.jsonl.lock",
+        line for line in GITIGNORE.splitlines()
+        if line.strip() and not line.startswith("#")
     ]
     if lines and lines[-1].strip():
         lines.append("")

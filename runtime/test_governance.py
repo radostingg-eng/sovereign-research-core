@@ -1,12 +1,16 @@
 import unittest
 from datetime import datetime
+from unittest import mock
 from .governance import (
     adversarial_review, choose_wakeup, evaluate_goal_observations,
-    goal_direction, goal_terminal_status, grade_goal, integrity_check,
-    make_goal, promote_prompt, prompt_variant, rollback_prompt,
-    summarise_goal_attribution, summarise_goals, validate_goal_close,
-    validate_goal_creation, validate_goal_progress,
+    goal_close_terminal_status, goal_direction, goal_terminal_status,
+    grade_goal, integrity_check, make_goal, promote_prompt, prompt_variant,
+    rollback_prompt, scored_goal_status, summarise_goal_attribution,
+    summarise_goals, validate_goal_close, validate_goal_creation,
+    validate_goal_progress,
 )
+
+MISS_SCORING_CUTOVER = "runtime.miss_scoring_cutover.MISS_SCORING_EFFECTIVE_AT"
 
 class GovernanceTests(unittest.TestCase):
     def test_adversarial_divergence(self):
@@ -387,6 +391,120 @@ class HostGoalObservationTests(unittest.TestCase):
         self.assertIn(
             "observed_value_forbidden_for_invalidation", problems)
         self.assertIn("invalidation_reason_missing", problems)
+
+    def test_deadline_miss_is_never_scored_as_invalidation_after_cutover(self):
+        goal = self.creation()["goal"]  # deadline 2026-09-18T14:00:00Z
+        late = self.close(
+            observed_at="2026-09-18T15:00:00Z",
+            closure_basis="invalidated",
+            invalidation_reason="The deadline passed short of the target.",
+        )
+        early = dict(late, observed_at="2026-09-18T13:00:00Z")
+        with mock.patch(MISS_SCORING_CUTOVER, "2026-09-01T00:00:00Z"):
+            self.assertEqual(
+                goal_close_terminal_status(
+                    goal, late, cycle_as_of=late["observed_at"]),
+                "missed",
+            )
+            self.assertEqual(
+                goal_close_terminal_status(
+                    goal, early, cycle_as_of=early["observed_at"]),
+                "invalidated",
+            )
+            self.assertEqual(
+                goal_close_terminal_status(
+                    goal, self.close(), cycle_as_of="2026-09-18T15:00:00Z"),
+                "met",
+            )
+        with mock.patch(MISS_SCORING_CUTOVER, "2026-09-30T00:00:00Z"):
+            self.assertEqual(
+                goal_close_terminal_status(
+                    goal, late, cycle_as_of=late["observed_at"]),
+                "invalidated",
+            )
+
+    def test_scored_view_reads_a_recorded_late_invalidation_as_missed(self):
+        # The recorded shape of the 2026-10-09 close of
+        # goal-20260918-live-goal-lifecycle; the record itself is unchanged.
+        goal = self.creation(deadline="2026-09-26T18:00:00Z")["goal"]
+        payload = {
+            "goal_id": "goal-one",
+            "event": "closed",
+            "status": "closed",
+            "terminal_status": "invalidated",
+            "closure_basis": "invalidated",
+            "closed_at": "2026-10-09T00:02:38.972Z",
+            "goal": goal,
+        }
+        self.assertEqual(scored_goal_status(payload), "missed")
+        early = dict(payload, closed_at="2026-09-20T00:00:00Z")
+        self.assertEqual(scored_goal_status(early), "invalidated")
+        row = summarise_goals([
+            {"record_type": "goal_event", "payload": payload},
+        ])["recent_closed"][0]
+        self.assertEqual(row["terminal_status"], "invalidated")
+        self.assertEqual(row["scored_terminal_status"], "missed")
+
+    def test_append_only_regrade_is_what_goal_summaries_read(self):
+        # N10: goal-20260918-live-goal-lifecycle closed invalidated after its
+        # deadline; a re-grade record corrects it without rewriting it.
+        import tempfile
+        from pathlib import Path
+
+        from .audit_store import AuditJournal
+        from .governance import append_goal_regrade, latest_goal_regrades
+
+        goal = self.creation(deadline="2026-09-26T18:00:00Z")["goal"]
+        closed_payload = {
+            "goal_id": "goal-one", "event": "closed", "status": "closed",
+            "terminal_status": "invalidated",
+            "closure_basis": "invalidated",
+            "closed_at": "2026-10-09T00:02:38.972Z", "goal": goal,
+        }
+        reason = ("Closed invalidated after its own deadline; a missed "
+                  "target is not an invalid goal.")
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = AuditJournal(Path(tmp) / "host-cycle.jsonl")
+            journal.append(
+                record_id="goal:goal-one:closed:cycle-close",
+                record_type="goal_event", agent="sovereign-host",
+                payload=closed_payload)
+            self.assertEqual(
+                summarise_goals(journal.read())["invalidated_count"], 1)
+
+            record, created = append_goal_regrade(
+                journal, goal_id="goal-one", terminal_status="missed",
+                reason=reason, regraded_at="2026-10-28T16:00:00Z")
+
+            self.assertTrue(created)
+            self.assertEqual(record["record_id"], "goal-regrade:goal-one:1")
+            self.assertEqual(record["caused_by"],
+                             ["goal:goal-one:closed:cycle-close"])
+            records = journal.read()
+            self.assertEqual(records[0]["payload"], closed_payload)
+            self.assertEqual(
+                latest_goal_regrades(records)["goal-one"]["from_status"],
+                "invalidated")
+            summary = summarise_goals(records)
+            row = summary["recent_closed"][0]
+            self.assertEqual(row["terminal_status"], "missed")
+            self.assertEqual(row["original_terminal_status"], "invalidated")
+            self.assertEqual(row["regrade_record_id"],
+                             "goal-regrade:goal-one:1")
+            self.assertEqual(summary["invalidated_count"], 0)
+            self.assertEqual(
+                summarise_goal_attribution(records)["outcome_counts"]
+                ["missed"], 1)
+            self.assertEqual(
+                append_goal_regrade(
+                    journal, goal_id="goal-one", terminal_status="missed",
+                    reason=reason, regraded_at="2026-10-28T17:00:00Z"),
+                (None, False))
+            with self.assertRaisesRegex(
+                    ValueError, "goal_regrade_goal_not_closed"):
+                append_goal_regrade(
+                    journal, goal_id="goal-two", terminal_status="missed",
+                    reason=reason, regraded_at="2026-10-28T16:00:00Z")
 
     def test_closed_summary_separates_lifecycle_and_grade(self):
         goal = self.creation()["goal"]

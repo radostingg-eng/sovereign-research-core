@@ -16,8 +16,8 @@ from .input_artifacts import (
 from .host_feedback import FEEDBACK_FILENAME, write_validation_feedback
 from .integrity import load_journal_records
 from .profile_paths import profile_root
+from .admission_policy import partition_with_quality
 from .run_host_cycle import (
-    partition_validation_errors,
     persisted_snapshot_id,
     validate_input,
 )
@@ -146,18 +146,22 @@ def select_input_paths(
     changed_names: Sequence[str] | None = None,
 ) -> list[Path]:
     """Select changed inputs, or the newest input for manual validation."""
+    from .work_order import NEXT_RUN_FILENAME
     input_dir = input_dir.resolve()
     if changed_names is None:
         paths = [
             path for path in sorted(input_dir.glob("*.json"))
-            if path.name != FEEDBACK_FILENAME
+            if path.name not in (FEEDBACK_FILENAME, NEXT_RUN_FILENAME)
             and not path.name.startswith(".")
         ]
         return paths[-1:] if paths else []
     selected = []
     for name in changed_names:
         path = Path(name)
-        if path.name == FEEDBACK_FILENAME or path.name.startswith("."):
+        if (
+            path.name in (FEEDBACK_FILENAME, NEXT_RUN_FILENAME)
+            or path.name.startswith(".")
+        ):
             continue
         candidate = (
             path.resolve()
@@ -287,7 +291,9 @@ def validate_path(
         input_dir=canonical_input_dir,
         require_full_schema=True,
     )
-    blocking_errors, _advisories = partition_validation_errors(
+    # Only strict-core (INTEGRITY) errors refuse; QUALITY codes are warned
+    # and quarantined at execution (runtime/admission_policy.py).
+    blocking_errors, _quality, _advisories = partition_with_quality(
         document.hydrated,
         errors,
     )

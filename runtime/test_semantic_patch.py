@@ -51,7 +51,7 @@ def _fixture():
             },
             {
                 "op": "add",
-                "path": "/stage_outputs/mcd",
+                "path": "/stage_outputs/qwv",
                 "value": {"status": "completed", "finding": "host-authored"},
                 "array_guards": [],
             },
@@ -116,7 +116,7 @@ class SemanticPatchTests(unittest.TestCase):
         self.assertFalse(output["evidence_calls"][0]["call"]["result"]["ok"])
         self.assertTrue(output["evidence_calls"][1]["call"]["result"]["ok"])
         self.assertEqual(
-            output["stage_outputs"]["mcd"]["finding"], "host-authored"
+            output["stage_outputs"]["qwv"]["finding"], "host-authored"
         )
         self.assertNotIn("operations", output)
         self.assertEqual(decode_json(source.decode())["stage_outputs"], {})
@@ -187,7 +187,7 @@ class SemanticPatchTests(unittest.TestCase):
         output = decode_json(result.source_bytes.decode())
         self.assertEqual(output["corrects_candidate_id"], refusal["candidate_id"])
         self.assertTrue(output["evidence_calls"][1]["call"]["result"]["ok"])
-        self.assertEqual(output["stage_outputs"]["mcd"]["status"], "completed")
+        self.assertEqual(output["stage_outputs"]["qwv"]["status"], "completed")
         lexical_only = {**patch, "operations": []}
         parsed = decode_json(_materialize(
             missing, refusal["archive"], refusal, lexical_only
@@ -206,6 +206,75 @@ class SemanticPatchTests(unittest.TestCase):
             _materialize(source, archive, _fixture()[2], {
                 **patch,
                 "base_candidate_id": _fixture()[2]["candidate_id"],
+            })
+
+    def test_v2_add_dash_appends_without_overwriting(self):
+        source, archive, refusal, patch = _fixture()
+        item = {"call": {"tool_call_id": "call-c", "result": {"ok": True}}}
+        patch = {**patch, "schema_version": 2, "operations": [
+            {"op": "add", "path": "/evidence_calls/-", "value": item,
+             "array_guards": []},
+            {"op": "add", "path": "/evidence_calls/-", "value": item,
+             "array_guards": []},
+        ]}
+        output = decode_json(
+            _materialize(source, archive, refusal, patch).source_bytes.decode()
+        )
+        ids = [c["call"]["tool_call_id"] for c in output["evidence_calls"]]
+        self.assertEqual(ids, ["call-a", "call-b", "call-c", "call-c"])
+        for bad, reason in (
+            ({"op": "replace", "path": "/evidence_calls/-", "expected": 1,
+              "value": 2, "array_guards": []}, "array_index"),
+            ({"op": "add", "path": "/evidence_calls/1", "value": item,
+              "array_guards": []}, "add_array_item"),
+            ({"op": "add", "path": "/evidence_calls/-/call", "value": item,
+              "array_guards": []}, "array_index"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(SemanticPatchError, reason):
+                    _materialize(
+                        source, archive, refusal,
+                        {**patch, "operations": [bad]},
+                    )
+        with self.assertRaisesRegex(SemanticPatchError, "overlapping_paths"):
+            # On an object "-" is an ordinary key, so a repeat would overwrite.
+            _materialize(source, archive, refusal, {**patch, "operations": [
+                {"op": "add", "path": "/stage_outputs/-", "value": 1,
+                 "array_guards": []},
+                {"op": "add", "path": "/stage_outputs/-", "value": 2,
+                 "array_guards": []},
+            ]})
+        with self.assertRaisesRegex(SemanticPatchError, "overlapping_paths"):
+            _materialize(source, archive, refusal, {**patch, "operations": [
+                {"op": "add", "path": "/evidence_calls/-", "value": item,
+                 "array_guards": []},
+                {"op": "replace", "path": "/evidence_calls",
+                 "expected": decode_json(source.decode())["evidence_calls"],
+                 "value": [], "array_guards": []},
+            ]})
+
+    def test_v2_empty_lexical_edits_on_valid_base_is_no_repair(self):
+        # v2r91/v2r92/v2r95 were refused as lexical_not_needed for [] alone.
+        source, archive, refusal, patch = _fixture()
+        patch = {**patch, "schema_version": 2, "lexical_edits": []}
+        output = decode_json(
+            _materialize(source, archive, refusal, patch).source_bytes.decode()
+        )
+        self.assertTrue(output["evidence_calls"][1]["call"]["result"]["ok"])
+        self.assertEqual(
+            output["stage_outputs"]["qwv"]["finding"], "host-authored"
+        )
+        with self.assertRaisesRegex(SemanticPatchError, "operations"):
+            _materialize(
+                source, archive, refusal, {**patch, "operations": []}
+            )
+        with self.assertRaisesRegex(SemanticPatchError, "lexical_not_needed"):
+            _materialize(source, archive, refusal, {
+                **patch,
+                "lexical_edits": [{
+                    "op": "delete", "expected": ",",
+                    "before": "xxxxxxxx", "after": "yyyyyyyy",
+                }],
             })
 
     def test_v2_deletes_multiple_trailing_commas_against_original_bytes(self):
@@ -389,14 +458,31 @@ class SemanticPatchTests(unittest.TestCase):
 
     def test_rejects_lineage_edits_bad_pointers_and_unsafe_filenames(self):
         source, archive, refusal, patch = _fixture()
-        for pointer in (
-            "/corrects_candidate_id",
-            "/semantic_input_schema_version",
+        base = json.loads(source)
+        for pointer, value in (
+            ("/corrects_candidate_id", "cycle-forged.semantic.json@sha256:" + "0" * 64),
+            ("/semantic_input_schema_version", 99),
         ):
             changed = copy.deepcopy(patch)
-            changed["operations"][1]["path"] = pointer
-            with self.assertRaisesRegex(SemanticPatchError, "immutable_field"):
-                _materialize(source, archive, refusal, changed)
+            changed["operations"].append({
+                "op": "replace", "path": pointer,
+                "expected": base.get(pointer.lstrip("/")),
+                "value": value, "array_guards": [],
+            })
+            materialized = _materialize(source, archive, refusal, changed)
+            result = json.loads(materialized.source_bytes)
+            self.assertEqual(
+                result["corrects_candidate_id"],
+                materialized.base_candidate_id,
+            )
+            self.assertEqual(
+                result["semantic_input_schema_version"],
+                base["semantic_input_schema_version"],
+            )
+        changed = copy.deepcopy(patch)
+        changed["operations"][1]["path"] = "/corrects_candidate_id/nested"
+        with self.assertRaisesRegex(SemanticPatchError, "immutable_field"):
+            _materialize(source, archive, refusal, changed)
         changed = copy.deepcopy(patch)
         changed["operations"][1]["path"] = "/stage_outputs/~2bad"
         with self.assertRaisesRegex(SemanticPatchError, "pointer_escape"):
@@ -426,5 +512,351 @@ class SemanticPatchTests(unittest.TestCase):
                 )
 
 
+def _duplicate_identity_fixture():
+    """Two array items sharing one identity value: an unpatchable pair
+    unless the guard also pins the exact item via expected_item."""
+    base = {
+        "semantic_input_schema_version": 1,
+        "cycle_id": "cycle-dup",
+        "opportunity_updates": [
+            {"opportunity_id": "dup-id", "to_state": "screened"},
+            {"opportunity_id": "dup-id", "to_state": "watch"},
+        ],
+        "stage_outputs": {},
+    }
+    source = (json.dumps(base, indent=2) + "\n").encode()
+    digest = hashlib.sha256(source).hexdigest()
+    name = "cycle-dup.semantic.json"
+    archive = f"cycle-dup.semantic-{digest}.json"
+    candidate_id = f"{name}@sha256:{digest}"
+    refusal = {
+        "candidate_id": candidate_id,
+        "input": name,
+        "sha256": digest,
+        "archive": archive,
+        "erased": False,
+    }
+    patch = {
+        "schema_version": 1,
+        "base_candidate_id": candidate_id,
+        "output_filename": "cycle-dup-v2.semantic.json",
+        "operations": [{
+            "op": "replace",
+            "path": "/opportunity_updates/1/to_state",
+            "expected": "watch",
+            "value": "researching",
+            "array_guards": [{
+                "array_item_path": "/opportunity_updates/1",
+                "identity_path": "/opportunity_updates/1/opportunity_id",
+                "expected": "dup-id",
+            }],
+        }],
+    }
+    return source, archive, refusal, patch, base
+
+
+class DuplicateIdentityGuardEscapeTests(unittest.TestCase):
+    def test_non_unique_identity_is_refused_without_expected_item(self):
+        source, archive, refusal, patch, _base = _duplicate_identity_fixture()
+        with self.assertRaisesRegex(
+            SemanticPatchError, "array_guard_not_unique"
+        ):
+            _materialize(source, archive, refusal, patch)
+
+    def test_expected_item_pins_the_exact_sibling_and_is_accepted(self):
+        source, archive, refusal, patch, base = _duplicate_identity_fixture()
+        pinned = copy.deepcopy(patch)
+        pinned["operations"][0]["array_guards"][0]["expected_item"] = (
+            base["opportunity_updates"][1]
+        )
+        result = _materialize(source, archive, refusal, pinned)
+        materialized = json.loads(result.source_bytes)
+        self.assertEqual(
+            materialized["opportunity_updates"][1]["to_state"],
+            "researching",
+        )
+        self.assertEqual(
+            materialized["opportunity_updates"][0]["to_state"], "screened",
+        )
+
+    def test_expected_item_that_does_not_match_the_item_is_still_refused(self):
+        source, archive, refusal, patch, base = _duplicate_identity_fixture()
+        wrong = copy.deepcopy(patch)
+        wrong["operations"][0]["array_guards"][0]["expected_item"] = {
+            **base["opportunity_updates"][1], "to_state": "not_the_real_one",
+        }
+        with self.assertRaisesRegex(
+            SemanticPatchError, "array_guard_not_unique"
+        ):
+            _materialize(source, archive, refusal, wrong)
+
+    def test_expected_item_key_alone_is_not_a_shape_violation(self):
+        source, archive, refusal, patch, base = _duplicate_identity_fixture()
+        pinned = copy.deepcopy(patch)
+        pinned["operations"][0]["array_guards"][0]["expected_item"] = (
+            base["opportunity_updates"][1]
+        )
+        # Confirm the optional key itself passes the guard shape check,
+        # independent of whether it happens to resolve the ambiguity, by
+        # also proving an unrelated shape violation (an unknown guard key)
+        # is still refused.
+        bad_shape = copy.deepcopy(pinned)
+        bad_shape["operations"][0]["array_guards"][0]["unexpected"] = True
+        with self.assertRaisesRegex(SemanticPatchError, "array_guard_shape"):
+            _materialize(source, archive, refusal, bad_shape)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoOpPatchOperationsAreSkippedTests(unittest.TestCase):
+    def test_identical_replace_is_skipped_not_refused(self):
+        source, archive, refusal, patch = _fixture()
+        base = json.loads(source)
+        changed = copy.deepcopy(patch)
+        changed["operations"].append({
+            "op": "replace", "path": "/cycle_id",
+            "expected": base["cycle_id"], "value": base["cycle_id"],
+            "array_guards": [],
+        })
+        result = json.loads(_materialize(source, archive, refusal, changed).source_bytes)
+        self.assertEqual(result["cycle_id"], base["cycle_id"])
+
+    def test_patch_with_only_no_op_operations_is_refused(self):
+        source, archive, refusal, patch = _fixture()
+        base = json.loads(source)
+        changed = copy.deepcopy(patch)
+        changed["operations"] = [{
+            "op": "replace", "path": "/cycle_id",
+            "expected": base["cycle_id"], "value": base["cycle_id"],
+            "array_guards": [],
+        }]
+        with self.assertRaisesRegex(SemanticPatchError, "no_effective_operations"):
+            _materialize(source, archive, refusal, changed)
+
+
+class OutputFilenameNormalizationTests(unittest.TestCase):
+    """The host's first-write output_filename usually names the .semantic-
+    patch.json it is committing rather than the .semantic.json it
+    materializes; normalize the former to the latter before validating."""
+
+    def test_semantic_patch_json_suffix_is_normalized_to_semantic_json(self):
+        source, archive, refusal, patch = _fixture()
+        changed = {
+            **patch,
+            "output_filename": "cycle-sample-v2.semantic-patch.json",
+        }
+        result = _materialize(source, archive, refusal, changed)
+        self.assertEqual(result.output_name, "cycle-sample-v2.semantic.json")
+
+    def test_derived_name_still_enforces_safety_and_non_identity(self):
+        source, archive, refusal, patch = _fixture()
+        unsafe = {
+            **patch, "output_filename": "../evil.semantic-patch.json",
+        }
+        with self.assertRaisesRegex(SemanticPatchError, "output_filename"):
+            _materialize(source, archive, refusal, unsafe)
+        same_as_base = {
+            **patch,
+            "output_filename": "cycle-sample.semantic-patch.json",
+        }
+        with self.assertRaisesRegex(SemanticPatchError, "base_identity"):
+            _materialize(source, archive, refusal, same_as_base)
+
+    def test_unrelated_suffix_is_unaffected_and_still_fails(self):
+        source, archive, refusal, patch = _fixture()
+        changed = {**patch, "output_filename": "cycle-sample-v2.txt"}
+        with self.assertRaisesRegex(SemanticPatchError, "output_filename"):
+            _materialize(source, archive, refusal, changed)
+
+
+class ReplaceWithoutExpectedAsAddTests(unittest.TestCase):
+    """A `replace` the host forgot to convert to `add` for a brand-new
+    object key materializes the same as if it had been named correctly,
+    as long as the key genuinely is absent from the base."""
+
+    def test_absent_object_key_is_treated_as_add(self):
+        source, archive, refusal, patch = _fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"].append({
+            "op": "replace",
+            "path": "/evidence_calls/1/call/new_field",
+            "value": "host-authored",
+            "array_guards": [{
+                "array_item_path": "/evidence_calls/1",
+                "identity_path": "/evidence_calls/1/call/tool_call_id",
+                "expected": "call-b",
+            }],
+        })
+        result = json.loads(
+            _materialize(source, archive, refusal, changed).source_bytes
+        )
+        self.assertEqual(
+            result["evidence_calls"][1]["call"]["new_field"],
+            "host-authored",
+        )
+
+    def test_existing_key_without_expected_still_fails_operation_shape(self):
+        source, archive, refusal, patch = _fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"].append({
+            "op": "replace",
+            "path": "/evidence_calls/1/call/tool_call_id",
+            "value": "call-b-renamed",
+            "array_guards": [],
+        })
+        with self.assertRaisesRegex(SemanticPatchError, "operation_shape"):
+            _materialize(source, archive, refusal, changed)
+
+
+def _identity_array_fixture():
+    """A base whose crossed array item carries its identity as a
+    top-level `<name>_id` key, the common shape the real host emits."""
+    base = {
+        "semantic_input_schema_version": 1,
+        "cycle_id": "cycle-guard-derive",
+        "research_agenda": {
+            "candidates": [
+                {"candidate_id": "alpha", "selected": False},
+                {"candidate_id": "beta", "selected": False},
+            ],
+        },
+        "stage_outputs": {},
+    }
+    source = (json.dumps(base, indent=2) + "\n").encode()
+    digest = hashlib.sha256(source).hexdigest()
+    name = "cycle-guard-derive.semantic.json"
+    archive = f"cycle-guard-derive.semantic-{digest}.json"
+    candidate_id = f"{name}@sha256:{digest}"
+    refusal = {
+        "candidate_id": candidate_id,
+        "input": name,
+        "sha256": digest,
+        "archive": archive,
+        "erased": False,
+    }
+    patch = {
+        "schema_version": 1,
+        "base_candidate_id": candidate_id,
+        "output_filename": "cycle-guard-derive-v2.semantic.json",
+        "operations": [{
+            "op": "replace",
+            "path": "/research_agenda/candidates/1/selected",
+            "expected": False,
+            "value": True,
+            "array_guards": [],
+        }],
+    }
+    return source, archive, refusal, patch, base
+
+
+class DerivedArrayGuardTests(unittest.TestCase):
+    """A replace/remove with an exact `expected` pre-image at the full
+    path already proves the host addressed the right array element, so a
+    missing array_guards can be derived from the base's own identity
+    field rather than refused outright."""
+
+    def test_replace_with_expected_and_empty_guards_derives_from_base(self):
+        source, archive, refusal, patch, _base = _identity_array_fixture()
+        result = json.loads(
+            _materialize(source, archive, refusal, patch).source_bytes
+        )
+        self.assertTrue(
+            result["research_agenda"]["candidates"][1]["selected"]
+        )
+
+    def test_remove_with_expected_and_empty_guards_derives_from_base(self):
+        source, archive, refusal, patch, _base = _identity_array_fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"] = [{
+            "op": "remove",
+            "path": "/research_agenda/candidates/1/selected",
+            "expected": False,
+            "array_guards": [],
+        }]
+        result = json.loads(
+            _materialize(source, archive, refusal, changed).source_bytes
+        )
+        self.assertNotIn(
+            "selected", result["research_agenda"]["candidates"][1]
+        )
+
+    def test_non_unique_identity_without_expected_item_still_fails(self):
+        source, archive, refusal, patch, _base = _duplicate_identity_fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"][0]["array_guards"] = []
+        with self.assertRaisesRegex(
+            SemanticPatchError, "array_guard_not_unique"
+        ):
+            _materialize(source, archive, refusal, changed)
+
+    def test_no_identity_key_keeps_failing_with_enriched_detail(self):
+        # evidence_calls items wrap their identity a level deeper (under
+        # "call"), so the item's own top-level keys carry none; derivation
+        # cannot invent one, so this still fails, now naming the item.
+        source, archive, refusal, patch = _fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"][0]["array_guards"] = []
+        with self.assertRaisesRegex(
+            SemanticPatchError,
+            r"array_guards_required:.*no_identity_key:/evidence_calls/1",
+        ):
+            _materialize(source, archive, refusal, changed)
+
+    def test_add_without_guards_still_fails_even_crossing_array(self):
+        source, archive, refusal, patch = _fixture()
+        changed = copy.deepcopy(patch)
+        # Drop the sibling ops entirely so nothing in this patch pins
+        # /evidence_calls/1: the add must stand on its own here.
+        changed["operations"] = [{
+            "op": "add",
+            "path": "/evidence_calls/1/call/new_field",
+            "value": "x",
+            "array_guards": [],
+        }]
+        with self.assertRaisesRegex(
+            SemanticPatchError,
+            r"array_guards_required:/evidence_calls/1/call/new_field$",
+        ):
+            _materialize(source, archive, refusal, changed)
+
+    def test_add_derives_guard_from_a_sibling_pinned_array_item(self):
+        # A sibling replace with a verified expected pre-image at
+        # /research_agenda/candidates/1/selected already proves the host
+        # addressed that exact array item; a second op adding a brand-new
+        # key to the same item can reuse that item's own identity instead
+        # of being refused for lacking a pre-image of its own.
+        source, archive, refusal, patch, _base = _identity_array_fixture()
+        changed = copy.deepcopy(patch)
+        changed["operations"].append({
+            "op": "add",
+            "path": "/research_agenda/candidates/1/scout_candidate_id",
+            "value": "scout-beta",
+            "array_guards": [],
+        })
+        result = json.loads(
+            _materialize(source, archive, refusal, changed).source_bytes
+        )
+        self.assertEqual(
+            result["research_agenda"]["candidates"][1]["scout_candidate_id"],
+            "scout-beta",
+        )
+
+    def test_add_without_any_sibling_pin_still_fails(self):
+        source, archive, refusal, patch, _base = _identity_array_fixture()
+        changed = copy.deepcopy(patch)
+        # Only the add op; no sibling in this patch establishes a verified
+        # pre-image anywhere under /research_agenda/candidates/1.
+        changed["operations"] = [{
+            "op": "add",
+            "path": "/research_agenda/candidates/1/scout_candidate_id",
+            "value": "scout-beta",
+            "array_guards": [],
+        }]
+        with self.assertRaisesRegex(
+            SemanticPatchError,
+            r"array_guards_required:"
+            r"/research_agenda/candidates/1/scout_candidate_id$",
+        ):
+            _materialize(source, archive, refusal, changed)

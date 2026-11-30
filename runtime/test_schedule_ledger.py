@@ -154,6 +154,7 @@ def _finish_gate_cycle(
     cycle_id: str,
     *,
     partial: bool = False,
+    status: str = "completed",
 ) -> None:
     journal = AuditJournal(root / "audit" / "journal.jsonl")
     receipt = build_receipt(
@@ -166,15 +167,19 @@ def _finish_gate_cycle(
         stages=[{
             "stage_id": "portfolio",
             "agent_id": "portfolio",
-            "status": "completed",
+            "status": status,
             "execution_order": 1,
             "started_at": "2026-09-19T10:00:00Z",
             "completed_at": "2026-09-19T10:01:00Z",
             "tools_used": [],
         }],
         tools_used=[],
-        status="completed",
-        decision_status="wait",
+        status=status,
+        decision_status="wait" if status == "completed" else status,
+        blockers=(
+            () if status == "completed"
+            else ("stage_reported_blocked:portfolio",)
+        ),
         self_improvement={
             "status": "none",
             "mutation_ids": [],
@@ -210,6 +215,7 @@ def _gate_summary(
     complete: set[int],
     partial: set[int] = frozenset(),
     manual: set[int] = frozenset(),
+    blocked: set[int] = frozenset(),
     mature_slots: int | None = None,
     activation_index: int = 0,
 ) -> dict[str, object]:
@@ -230,11 +236,12 @@ def _gate_summary(
             value["schedule_context"]["trigger"] = "manual"
             value["schedule_context"]["intervention"] = "operator"
             path.write_text(json.dumps(value), encoding="utf-8")
-        if index in complete or index in partial:
+        if index in complete or index in partial or index in blocked:
             _finish_gate_cycle(
                 root,
                 cycle_id,
                 partial=index in partial,
+                status="blocked" if index in blocked else "completed",
             )
     matured = slots if mature_slots is None else mature_slots
     now = anchor + (matured - 1) * timedelta(hours=1, minutes=0)
@@ -343,7 +350,7 @@ def test_context_v2_reports_unavailable_platform_id_without_inventing_one() -> N
     ]
 
 
-def test_unavailable_run_id_accounts_receipt_without_autonomy_or_alarm(
+def test_unavailable_run_id_counts_toward_gate_a_when_on_time(
     tmp_path: Path,
 ) -> None:
     _write_contract(tmp_path)
@@ -367,7 +374,7 @@ def test_unavailable_run_id_accounts_receipt_without_autonomy_or_alarm(
         configuration_reader=_configuration,
     )
     assert result["healthy"] is True
-    assert result["slots"][0]["status"] == "scheduled_unverified_run_id"
+    assert result["slots"][0]["status"] == "autonomous_success"
     events = AuditJournal(
         tmp_path / "runs" / "SCHEDULE_EVENTS.jsonl"
     ).read()
@@ -376,7 +383,7 @@ def test_unavailable_run_id_accounts_receipt_without_autonomy_or_alarm(
         if row["record_type"] == "schedule_publication"
     ]
     assert len(publications) == 1
-    assert publications[0]["payload"]["status"] == "scheduled_unverified_run_id"
+    assert "status" not in publications[0]["payload"]
     assert not [
         row for row in events
         if row["record_type"] == "schedule_incident"
@@ -387,8 +394,41 @@ def test_unavailable_run_id_accounts_receipt_without_autonomy_or_alarm(
             tmp_path / "audit" / "journal.jsonl"
         ).read(),
     )
-    assert gate["gate_a"]["complete_count"] == 0
+    assert gate["gate_a"]["complete_count"] == 1
     assert gate["gate_b"]["complete_count"] == 1
+
+
+def _late_metadata(_: Path, path: Path) -> dict[str, str]:
+    value = _metadata(_, path)
+    committed = datetime.fromisoformat(value["committed_at"])
+    value["committed_at"] = committed.replace(minute=40).isoformat()
+    return value
+
+
+def test_unavailable_run_id_late_commit_is_not_autonomous(
+    tmp_path: Path,
+) -> None:
+    _write_contract(tmp_path)
+    slot = "2026-09-19T10:00:00+00:00"
+    cycle_id = "cycle-late-no-run-id"
+    path = _write_candidate(tmp_path, slot, cycle_id)
+    value = json.loads(path.read_text(encoding="utf-8"))
+    value["schedule_context"] = _context(
+        slot,
+        schema_version=2,
+        platform_run_id=None,
+        platform_run_id_status="unavailable",
+    )
+    path.write_text(json.dumps(value), encoding="utf-8")
+    _finish_gate_cycle(tmp_path, cycle_id)
+
+    result = run_watchdog(
+        tmp_path,
+        now=datetime(2026, 9, 19, 11, 20, tzinfo=timezone.utc),
+        metadata_reader=_late_metadata,
+        configuration_reader=_configuration,
+    )
+    assert result["slots"][0]["status"] == "autonomous_late"
 
 
 def test_expected_slot_is_derived_from_started_at_and_grace() -> None:
@@ -852,6 +892,39 @@ def test_rejection_recovers_schedule_context_from_archived_candidate(
     assert slot["context"]["intervention"] == "none"
 
 
+def test_non_utf8_rejection_cannot_stop_schedule_accounting(tmp_path: Path) -> None:
+    _write_contract(tmp_path)
+    rejected = tmp_path / "host_staging" / "rejected"
+    rejected.mkdir(parents=True)
+    archive = "cycle-20260919T100000Z-invalid.semantic-hash.json"
+    source = rejected / archive
+    raw = b'{"cycle_id":"cycle-20260919T100000Z-invalid","text":"\xf6"}'
+    source.write_bytes(raw)
+    (rejected / "REJECTIONS.jsonl").write_text(
+        json.dumps({
+            "archive": archive,
+            "input": "cycle-20260919T100000Z-invalid.semantic.json",
+            "cycle_id": "cycle-20260919T100000Z-invalid",
+            "schedule_context": None,
+            "codes": ["semantic_utf8_invalid"],
+            "refused_at": "2026-09-19T10:05:00Z",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    result = run_watchdog(
+        tmp_path,
+        now=datetime(2026, 9, 19, 10, 20, tzinfo=timezone.utc),
+        metadata_reader=_metadata,
+        configuration_reader=_configuration,
+    )
+    slot = result["slots"][0]
+    assert slot["status"] == "refused"
+    assert slot["context"]["trigger"] == "unknown"
+    assert slot["context"]["intervention"] == "unknown"
+    assert source.read_bytes() == raw
+    assert result["configuration_problems"] == []
+
+
 def test_malformed_rejection_infers_slot_without_claiming_success(
     tmp_path: Path,
 ) -> None:
@@ -1082,6 +1155,70 @@ def test_gate_a_passes_at_seven_of_ten_claimed_scheduled_slots(
     assert len(summary["gate_a"]["window_slots"]) == 10
 
 
+def test_finalized_correction_is_not_shadowed_by_earlier_refusal(tmp_path: Path) -> None:
+    _write_contract(tmp_path)
+    slot = "2026-09-19T10:00:00+00:00"
+    cycle_id = "cycle-shared-retry"
+    candidate = _write_candidate(tmp_path, slot, cycle_id)
+    _finish_gate_cycle(tmp_path, cycle_id)
+    rejected = tmp_path / "host_staging" / "rejected"
+    rejected.mkdir(parents=True)
+    (rejected / "REJECTIONS.jsonl").write_text(
+        json.dumps({
+            "input": "earlier-correction.semantic.json",
+            "cycle_id": cycle_id,
+            "schedule_context": json.loads(candidate.read_text())["schedule_context"],
+            "codes": ["invalid_host_input"],
+            "refused_at": "2026-09-19T10:10:00Z",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    result = run_watchdog(
+        tmp_path,
+        now=datetime(2026, 9, 19, 10, 20, tzinfo=timezone.utc),
+        metadata_reader=_metadata,
+        configuration_reader=_configuration,
+    )
+    assert result["slots"][0]["status"] == "autonomous_success"
+    assert result["slots"][0]["candidate_path"].startswith("host_input/")
+
+
+def test_refused_slot_cannot_earn_gate_a_from_a_shared_completed_cycle(tmp_path: Path) -> None:
+    _write_contract(tmp_path)
+    cycle_id = "cycle-shared-retry"
+    _finish_gate_cycle(tmp_path, cycle_id)
+    events = AuditJournal(tmp_path / "runs" / "SCHEDULE_EVENTS.jsonl")
+    slot = "2026-09-19T10:00:00+00:00"
+    events.append(
+        record_id="incident:shared-retry",
+        record_type="schedule_incident",
+        agent="test",
+        payload={
+            "schema_version": 1,
+            "task_id": "task-hourly-1",
+            "slot": slot,
+            "state": "opened",
+            "status": "refused",
+            "cycle_id": cycle_id,
+            "context": _context(slot),
+            "schedule_errors": [],
+        },
+    )
+    events.append(
+        record_id="heartbeat:shared-retry",
+        record_type="watchdog_heartbeat",
+        agent="test",
+        payload={"task_id": "task-hourly-1", "evaluated_through": slot},
+    )
+    records = AuditJournal(tmp_path / "audit" / "journal.jsonl").read()
+    result = reliability_gate_summary(tmp_path, records=records)
+    row = result["mature_slots"][0]
+    assert row["promoted_complete"] is True
+    assert row["gate_a_qualifies"] is False
+    assert result["gate_a"]["complete_count"] == 0
+    assert "gate_a_publication_not_qualified:refused" in row["reasons"]
+
+
 def test_slot_outcomes_count_full_window_when_detail_is_bounded(
     tmp_path: Path,
 ) -> None:
@@ -1145,12 +1282,53 @@ def test_slot_outcomes_distinguish_refused_missing_and_unaccounted(
         "accounted": 2,
         "opened": 1,
         "promoted_complete": 0,
+        "opened_not_complete": 0,
         "refused": 1,
         "missing": 1,
         "statuses": {
             "missing": 1, "refused": 1, "unaccounted": 1,
         },
     }
+
+
+def test_slot_outcomes_do_not_credit_a_finalized_blocked_cycle(
+    tmp_path: Path,
+) -> None:
+    # Production 2026-10-26T03:57Z: the watchdog published a full cycle whose
+    # receipt was blocked as autonomous_success because receipt and
+    # finalization records existed, so success+late exceeded
+    # promoted_complete and the opened slot fit no outcome bucket.
+    summary = _gate_summary(
+        tmp_path, slots=4, complete={0, 1, 3}, blocked={2},
+    )
+    events = AuditJournal(
+        tmp_path / "runs" / "SCHEDULE_EVENTS.jsonl"
+    ).read()
+    slot = "2026-09-19T12:00:00+00:00"
+    assert any(
+        event["record_type"] == "schedule_publication"
+        and event["payload"]["slot"] == slot
+        for event in events
+    )
+    outcomes = summary["slot_outcomes"]
+    statuses = outcomes["statuses"]
+    assert statuses == {
+        "autonomous_success": 3, "receipt_not_complete": 1,
+    }
+    assert outcomes["opened"] == (
+        outcomes["promoted_complete"] + outcomes["refused"]
+        + outcomes["opened_not_complete"]
+    )
+    assert outcomes["opened_not_complete"] == 1
+    assert statuses["autonomous_success"] == outcomes["promoted_complete"]
+    row = next(
+        row for row in summary["mature_slots"] if row["slot"] == slot
+    )
+    assert row["status"] == "receipt_not_complete"
+    assert row["recorded_status"] == "autonomous_success"
+    assert "receipt_status:blocked" in row["reasons"]
+    assert row["gate_a_qualifies"] is False
+    assert summary["gate_a"]["complete_count"] == 3
 
 
 def test_gate_a_excludes_partial_and_intervened_receipts(
@@ -1647,3 +1825,144 @@ def test_recent_resets_are_bounded_without_capping_reset_count(
     assert summary["reset_count"] == total_resets
     assert len(summary["recent_resets"]) == RECENT_RESET_RECORD_LIMIT
     assert summary["audit_problems"] == []
+
+def test_configuration_identity_uses_profile_root_prompt(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "prompts").mkdir()
+    prompt = tmp_path / "prompts" / "host-standing-schedule.md"
+    prompt.write_text("executor prompt\n", encoding="utf-8")
+
+    identity = _configuration_identity(tmp_path)
+
+    assert identity["effective_prompt_sha256"] == hashlib.sha256(
+        prompt.read_bytes()
+    ).hexdigest()
+
+
+def test_late_promotion_of_on_time_host_commit_is_autonomous(
+    tmp_path: Path,
+) -> None:
+    # 2026-10-14: the Mac was offline and promoted an on-time host commit
+    # hours later; timing must use the host's staging commit.
+    _write_contract(tmp_path)
+    slot = "2026-09-19T10:00:00+00:00"
+    cycle_id = "cycle-late-promotion"
+    path = _write_candidate(tmp_path, slot, cycle_id)
+    value = json.loads(path.read_text(encoding="utf-8"))
+    value["schedule_context"] = _context(
+        slot,
+        schema_version=2,
+        platform_run_id=None,
+        platform_run_id_status="unavailable",
+    )
+    path.write_text(json.dumps(value), encoding="utf-8")
+    _finish_gate_cycle(tmp_path, cycle_id)
+
+    result = run_watchdog(
+        tmp_path,
+        now=datetime(2026, 9, 19, 11, 20, tzinfo=timezone.utc),
+        metadata_reader=_late_metadata,
+        staging_reader=_metadata,
+        configuration_reader=_configuration,
+    )
+    assert result["slots"][0]["status"] == "autonomous_success"
+
+
+def _prior_run_ledger(
+    root: Path, slots: list[tuple[str, str | None, str | None]],
+) -> list[dict[str, object]]:
+    """One schedule event per slot (status, cycle_id, prior_run_outcome) and
+    the receipts of every non-refused cycle; returns the journal records."""
+    _write_contract(root)
+    anchor = datetime(2026, 9, 19, 10, tzinfo=timezone.utc)
+    events = AuditJournal(root / "runs" / "SCHEDULE_EVENTS.jsonl")
+    records: list[dict[str, object]] = []
+    for index, (status, cycle_id, claim) in enumerate(slots):
+        slot = (anchor + timedelta(hours=index)).isoformat()
+        published = status == "autonomous_success"
+        payload: dict[str, object] = {
+            "schema_version": 1, "task_id": "task-hourly-1", "slot": slot,
+            "status": status, "cycle_id": cycle_id,
+        }
+        if not published:
+            payload.update({"state": "opened", "schedule_errors": []})
+        events.append(
+            record_id=f"schedule-event:{index}",
+            record_type=(
+                "schedule_publication" if published else "schedule_incident"),
+            agent="schedule-watchdog",
+            payload=payload,
+        )
+        if cycle_id is None or status == "refused":
+            continue
+        _write_candidate(root, slot, cycle_id)
+        path = root / "host_input" / f"{cycle_id}.json"
+        value = json.loads(path.read_text(encoding="utf-8"))
+        value["schedule_context"]["prior_run_outcome"] = claim
+        path.write_text(json.dumps(value), encoding="utf-8")
+        # Older receipts name no input file; the cycle id names it.
+        host = {"input": path.name} if index % 2 else {}
+        records.append({"record_type": "cycle_receipt", "payload": {
+            "cycle_id": cycle_id, "host": host}})
+    events.append(
+        record_id="watchdog-heartbeat:prior-run",
+        record_type="watchdog_heartbeat",
+        agent="schedule-watchdog",
+        payload={
+            "schema_version": 1, "task_id": "task-hourly-1",
+            "evaluated_through": (
+                anchor + timedelta(hours=len(slots) - 1)).isoformat(),
+        },
+    )
+    return records
+
+
+def test_prior_run_reports_compare_claims_with_the_previous_slot(
+    tmp_path: Path,
+) -> None:
+    records = _prior_run_ledger(tmp_path, [
+        ("autonomous_success", "cycle-a", "landed"),  # no prior slot
+        ("missing", None, None),
+        # Desk validation 2026-10-27: the run after a missed slot said
+        # "landed".
+        ("autonomous_success", "cycle-b", "landed"),
+        ("refused", "cycle-r", None),
+        ("autonomous_success", "cycle-c", "landed"),  # a refused file landed
+        ("autonomous_late", "cycle-e", "write_blocked"),
+        ("autonomous_success", "cycle-d", "unknown"),
+        ("autonomous_success", "cycle-f", "landed"),
+    ])
+
+    reports = reliability_gate_summary(
+        tmp_path, records=records)["prior_run_reports"]
+
+    assert (reports["agree"], reports["disagree"], reports["unknown"]) == (
+        2, 2, 2)
+    assert reports["landed_on_missing_slot"] == 1
+    assert reports["recent_disagreements"] == [
+        {"cycle_id": "cycle-b", "claimed": "landed", "ledger": "missing"},
+        {"cycle_id": "cycle-e", "claimed": "write_blocked",
+         "ledger": "accepted"},
+    ]
+    assert reports["disagreements_not_shown"] == 0
+    assert "404" in reports["rule"]
+
+
+def test_prior_run_reports_show_the_last_five_disagreements(
+    tmp_path: Path,
+) -> None:
+    records = _prior_run_ledger(tmp_path, [
+        ("autonomous_success", f"cycle-{index}", "code_error:boom")
+        for index in range(8)
+    ])
+
+    reports = reliability_gate_summary(
+        tmp_path, records=records)["prior_run_reports"]
+
+    assert (reports["agree"], reports["disagree"], reports["unknown"]) == (
+        0, 7, 1)
+    assert reports["landed_on_missing_slot"] == 0
+    assert [row["cycle_id"] for row in reports["recent_disagreements"]] == [
+        f"cycle-{index}" for index in range(3, 8)]
+    assert reports["disagreements_not_shown"] == 2

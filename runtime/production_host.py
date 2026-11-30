@@ -178,8 +178,22 @@ class ProductionHostExecutor:
         decision_repetition: Mapping[str, Any] | None = None,
         executor_origin: str | None = None,
         input_git_metadata: Mapping[str, Any] | None = None,
+        admission_warnings: Iterable[str] = (),
+        admission_quarantine: Iterable[Mapping[str, Any]] = (),
+        admission_retained: Mapping[str, Mapping[str, int]] | None = None,
+        host_work: Mapping[str, Any] | None = None,
+        research_delivery: Mapping[str, Any] | None = None,
+        runtime_identity: Mapping[str, Any] | None = None,
+        host_run_metrics: Mapping[str, Any] | None = None,
+        admitted_decision: Mapping[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any], ResumeState]:
-        """Run/resume a cycle and persist each genuinely new stage exactly once."""
+        """Run/resume a cycle and persist each genuinely new stage exactly once.
+
+        ``admitted_decision`` is the host input's ``decision`` as admission
+        left it. The receipt's change conditions come from the decision
+        stage's output, which mirrors it; a section admission dropped from
+        the decision (a quality warning, never a refusal) is left out of the
+        receipt too, so the receipt never refuses what admission accepted."""
         if executor_origin is not None and (
             not isinstance(executor_origin, str)
             or executor_origin not in ALLOWED_EXECUTOR_ORIGINS
@@ -370,11 +384,36 @@ class ProductionHostExecutor:
                 }
         stages = [stage_meta[job.agent_id] for job in sequence]
 
-        decision = _decision_status(result.outputs.get("decision"))
+        decision_output = result.outputs.get("decision")
+        decision = _decision_status(decision_output)
         if decision is None:
             decision = "blocked" if result.blocked else "wait"
         if decision not in ALLOWED_DECISIONS:
             decision = "blocked"
+        decision_change_conditions = (
+            deepcopy(decision_output.get("change_conditions"))
+            if isinstance(decision_output, Mapping)
+            and isinstance(decision_output.get("change_conditions"), list)
+            else None
+        )
+        decision_change_condition_reviews = (
+            deepcopy(decision_output.get("change_condition_reviews"))
+            if isinstance(decision_output, Mapping)
+            and isinstance(decision_output.get("change_condition_reviews"), list)
+            else None
+        )
+        # cycle-20261029T145500Z-syn19: admission quarantined
+        # decision.change_conditions (a row without observation_rule) but the
+        # decision stage kept its copy, and the receipt refused the cycle
+        # after the host had saved an IBKR instruction. A resumed cycle reuses
+        # its persisted stage output, so the check is made here, at the
+        # receipt, for new and resumed runs alike.
+        if admitted_decision is not None:
+            if not isinstance(admitted_decision.get("change_conditions"), list):
+                decision_change_conditions = None
+            if not isinstance(
+                    admitted_decision.get("change_condition_reviews"), list):
+                decision_change_condition_reviews = None
 
         receipt = build_receipt(
             cycle_id=cycle_id,
@@ -391,6 +430,7 @@ class ProductionHostExecutor:
             host={
                 "cognitive_execution_claim": host_claim,
                 "host_type": "chatgpt-scheduled-task",
+                **({"input": context["host_input"]} if "host_input" in context else {}),
             },
             blockers=result.errors,
             # The plan's own required jobs, so the receipt is checked against
@@ -406,6 +446,15 @@ class ProductionHostExecutor:
             evidence_completeness=evidence_completeness,
             evidence_advisories=evidence_advisories,
             decision_repetition=decision_repetition,
+            decision_change_conditions=decision_change_conditions,
+            decision_change_condition_reviews=decision_change_condition_reviews,
+            admission_warnings=admission_warnings,
+            admission_quarantine=admission_quarantine,
+            admission_retained=admission_retained,
+            host_work=host_work,
+            research_delivery=research_delivery,
+            runtime_identity=runtime_identity,
+            host_run_metrics=host_run_metrics,
             executor_provenance=(
                 {
                     "schema_version": 1,

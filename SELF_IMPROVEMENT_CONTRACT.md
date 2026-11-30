@@ -63,9 +63,9 @@ The LLM may define and interpret metrics, but cannot waive deterministic gates.
 
 A passed candidate is never written directly over production. The host creates a candidate branch from the exact production parent, applies the exact proposal, runs the required checks, and persists the resulting commit identity. Only after the deterministic evidence gate passes may the host promote the candidate into `main` (normally by merging the validated candidate branch or applying the exact validated commit through GitHub). The promotion record must contain the production parent SHA, candidate SHA, evaluation, tests and mutation ID.
 
-Each promoted mutation receives a monotonically increasing version and retains its parent version, full proposal, failure causes and evaluation. Only one runtime mutation is active at a time. A subsequent promotion retires the prior mutation. A triggered rollback retires the active mutation and records the rollback reason and the exact prior production version to restore.
+Each promoted mutation receives a monotonically increasing version and retains its parent version, full proposal, failure causes and evaluation. The promotion record also carries the promotion timestamp. Only one runtime mutation is active at a time. A subsequent promotion retires the prior mutation with a retirement timestamp. A triggered rollback retires the active mutation with a rollback timestamp and records the rollback reason and the exact prior production version to restore. Those interval timestamps are used to attribute later cycles only when the cycle started while that mutation was active.
 
-Promotion does not rewrite prior decisions or audit history. It changes only the effective system version used by future runs.
+Promotion does not rewrite prior decisions or audit history. It changes only the effective system version used by future runs. Cycles that began before promotion are not retroactively attributed to the new mutation.
 
 ## Autonomous operation
 

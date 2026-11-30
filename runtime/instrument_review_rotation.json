@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "note": [
+    "Weekly instrument-class review rotation (brain review item 14, runtime/instrument_reviews.py).",
+    "Each week NEXT_RUN duty instrument_review names the first class below with no verdict in the 8 weeks before the week's start (all reviewed: the least recently reviewed).",
+    "The order is the review priority for a long-dated covered-call and cash-secured-put seller. Editing this file changes runtime/ and needs a schedule repin."
+  ],
+  "common_question": "For this operator (sells long-dated covered calls and cash-secured puts, never buys options, EU (Czech) retail client at IBKR): can he sell covered calls or cash-secured puts on it at the longest listed expiry; what does it add to the book's risk; is it eligible for his EU retail IBKR account? Eligibility is evidenced by an IBKR read or an official source in the review run, otherwise it is stated as unknown, never assumed.",
+  "eligibility_pointers": [
+    "Regulation (EU) No 1286/2014 (PRIIPs): a packaged retail product sold to an EEA retail investor needs a key information document (KID); most US-domiciled ETFs publish none, so EEA brokers may reject retail opening orders in them.",
+    "IBKR FAQ https://ibkr.info/node/4718 (PRIIPs non-compliant products and EEA retail clients).",
+    "ops/event_probabilities.py legal stance: event contracts are a read-only signal for this operator.",
+    "Pointers to check in the review run, not evidence of this account's eligibility."
+  ],
+  "classes": [
+    {
+      "class_id": "broad_equity_etfs",
+      "label": "Broad equity ETFs with liquid LEAPs, and UCITS equivalents",
+      "examples": ["SPY", "RSP", "IWM", "IJR", "CSPX", "VWRA"],
+      "question": "Compare the longest listed expiry chains of SPY, RSP, IWM and IJR (open interest, spread) for a cash-secured put at a strike he would own; could a US ETF received on assignment be held and covered with calls; do UCITS equivalents (CSPX, VWRA) have listed long-dated options; how correlated is index exposure with the current put book?"
+    },
+    {
+      "class_id": "treasuries_bond_etfs",
+      "label": "Treasury bills and notes, and bond ETFs (yield on put collateral)",
+      "examples": ["US T-bills", "SGOV", "BIL", "TLT", "TIP", "VTIP", "STIP", "ANGL", "IB01"],
+      "question": "Can cash reserved for cash-secured puts sit in T-bills or a short Treasury fund (SGOV, BIL, UCITS IB01) and still secure the puts at IBKR (collateral value, settlement before an assignment); yield after costs and EUR/USD versus IBKR cash interest; are TLT or TIP optionable at the longest expiry and what duration risk would that add?"
+    },
+    {
+      "class_id": "index_options",
+      "label": "Cash-settled European-style index options (no early assignment)",
+      "examples": ["XSP", "SPX", "NDX", "RUT", "Eurex OESX"],
+      "question": "Would a long-dated cash-secured XSP or SPX put (European style, cash-settled: no early assignment, no share delivery) serve him better than a put on a single name or an ETF; how much cash secures it; what tail risk does it add to the current put book; index calls are never covered by his shares, so puts only; account permissions for index options."
+    },
+    {
+      "class_id": "currencies",
+      "label": "Currencies: EUR/USD exposure of USD obligations",
+      "examples": ["EUR.USD", "USD cash", "CZK"],
+      "question": "How large is the USD exposure that USD cash-secured put obligations and USD holdings create for a EUR or CZK based investor; should reserved put cash stay in USD so an assignment needs no conversion; is any hedge possible without buying options (forwards or futures eligibility unknown unless evidenced); what does a 10% EUR/USD move do to the book?"
+    },
+    {
+      "class_id": "gold_royalty",
+      "label": "Gold royalty and streaming companies, gold ETFs and ETCs",
+      "examples": ["FNV", "RGLD", "WPM", "GLD", "IAU", "SGLN"],
+      "question": "Do FNV, RGLD or WPM pass the glad-to-own test at a LEAPs put strike with liquid longest-expiry chains; does gold lower the book's drawdown correlation; is GLD (a US ETF) or an EU gold ETC the eligible vehicle, and does either have long-dated options he could sell?"
+    },
+    {
+      "class_id": "sector_etfs",
+      "label": "Sector and industry ETFs",
+      "examples": ["XLE", "XLF", "XLU", "XLV", "XBI", "SMH"],
+      "question": "Is longest-expiry put premium on a sector ETF (XLE, XLF, XLU, XLV, XBI, SMH) rich enough versus single names in that sector to replace a concentrated single-name put; which sectors would diversify rather than add to the book's largest put obligations?"
+    },
+    {
+      "class_id": "managed_futures",
+      "label": "Managed futures and trend-following funds",
+      "examples": ["KMLM", "DBMF", "UCITS trend funds"],
+      "question": "Do KMLM, DBMF or a UCITS trend fund have listed options at long expiries (if not, they matter only as a holding for reserved cash or a diversifier); how did they behave in equity drawdowns that assigned short puts; is any of them eligible for this account?"
+    },
+    {
+      "class_id": "crypto_etps",
+      "label": "Crypto ETFs and ETPs",
+      "examples": ["IBIT", "FBTC", "ETHA", "EU crypto ETNs"],
+      "question": "Are spot crypto ETFs (IBIT, ETHA) optionable at the longest expiry with usable spreads, and could he sell cash-secured puts on them and hold the shares if assigned; is a US crypto ETF or an EU crypto ETN eligible for an EU retail account, and is either optionable; how much drawdown risk would it add?"
+    },
+    {
+      "class_id": "event_contracts",
+      "label": "Event contracts and prediction markets (information only)",
+      "examples": ["ForecastEx", "Kalshi", "Polymarket"],
+      "information_only": true,
+      "question": "Information only, never a trade for him (ESMA statement of 3 July 2026, Czech National Bank retail bar, ForecastEx is buy-only, Kalshi and Polymarket are blocked in Czechia): which markets in the Mac event feed should inform which strike, expiry or cash-reserve decision, and is the feed's coverage good enough? adopt means adopt as an information input."
+    }
+  ]
+}

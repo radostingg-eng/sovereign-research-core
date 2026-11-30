@@ -1,0 +1,8 @@
+Emittent;BaFin-ID;ISIN;Meldepflichtiger;Position / Status;Art des Instruments;Art des Geschäfts;Durchschnittspreis;Währung;Aggregiertes Volumen;Mitteilungsdatum;Datum des Geschäfts;Ort des Geschäfts;Datum der Aktivierung
+Beispiel Werke AG;40001;DE000BSPW015;Dr. Anna Muster;Vorstand;Aktie;Kauf;41,20;EUR;82.400,00;08.10.2026;06.10.2026;XETRA;09.10.2026
+Beispiel Werke AG;40001;DE000BSPW015;Bernd Beispiel;Aufsichtsrat;Aktie;Kauf;40,10;EUR;20.050,00;16.10.2026;14.10.2026;XETRA;17.10.2026
+Beispiel Werke AG;40001;DE000BSPW015;Muster Beteiligungs GmbH;In enger Beziehung zu einer Person mit Führungsaufgaben;Aktie;Kauf;40,00;EUR;400.000,00;17.10.2026;15.10.2026;XETRA;18.10.2026
+Beispiel Werke AG;40001;DE000BSPW015;Dr. Anna Muster;Vorstand;Anleihe;Kauf;99,50;EUR;99.500,00;17.10.2026;15.10.2026;außerbörslich;18.10.2026
+Musterstadt Energie SE;40002;DE000MSTR014;Clara Klein;Vorstand;Aktie;Kauf;12,00;EUR;24.000,00;05.10.2026;02.10.2026;XETRA;06.10.2026
+Musterstadt Energie SE;40002;DE000MSTR014;Dieter Dorn;Aufsichtsrat;Aktie;Kauf;12,40;EUR;31.000,00;22.10.2026;20.10.2026;XETRA;23.10.2026
+Musterstadt Energie SE;40002;DE000MSTR014;Erika Ernst;Vorstand;Aktie;Verkauf;12,50;EUR;50.000,00;22.10.2026;21.10.2026;XETRA;23.10.2026

@@ -166,3 +166,191 @@ class AStagedInstructionIsADifferentObligationTests(unittest.TestCase):
         rows = open_recommendations([staged_receipt("a"),
                                      receipt("b", supersedes=["a"])])
         self.assertEqual([r["cycle_id"] for r in rows], ["b"])
+
+
+def create_event(cycle_id, instruction_id):
+    return {
+        "record_type": "order_instruction_event",
+        "payload": {
+            "cycle_id": cycle_id,
+            "operation": "create",
+            "verified_present": True,
+            "instruction_id": instruction_id,
+            "instruction": {"action": "BUY_TO_CLOSE", "symbol": "QKVQ"},
+        },
+    }
+
+
+class TwoLegRollTracksBothInstructionIdsTests(unittest.TestCase):
+    """A roll stages TWO distinct instructions (BUY to close, SELL to
+    open) under ONE recommendation/cycle_id. The singular
+    ibkr_instruction_id keeps its existing "most recent" meaning (a
+    correction/retry replacing one id), but a second leg's id must not
+    vanish from the board entirely: ibkr_instruction_ids accumulates
+    every distinct id this recommendation has actually staged.
+    """
+
+    def test_both_legs_ids_are_tracked(self):
+        rows = open_recommendations([
+            receipt("roll"),
+            create_event("roll", "4001"),
+            create_event("roll", "4002"),
+        ])
+        self.assertEqual(rows[0]["ibkr_instruction_ids"], ["4001", "4002"])
+        # Unchanged "most recent" semantics for the singular field.
+        self.assertEqual(rows[0]["ibkr_instruction_id"], "4002")
+
+    def test_a_single_instruction_still_reports_one_id(self):
+        rows = open_recommendations([
+            receipt("single"), create_event("single", "ibkr-9"),
+        ])
+        self.assertEqual(rows[0]["ibkr_instruction_ids"], ["ibkr-9"])
+
+    def test_a_repeated_create_of_the_same_id_is_not_duplicated(self):
+        rows = open_recommendations([
+            receipt("retry"),
+            create_event("retry", "ibkr-5"),
+            create_event("retry", "ibkr-5"),
+        ])
+        self.assertEqual(rows[0]["ibkr_instruction_ids"], ["ibkr-5"])
+
+
+class InstructionStateFromCardsTests(unittest.TestCase):
+    """Desk validation round 3, L21: FEEDBACK open_recommendations called
+    QKVQ 105 a transmittable saved instruction while its card, in the same
+    file, said absent_from_listing."""
+
+    def records(self, *reads):
+        from .test_decision_cards import accepted_read, cycle_receipt
+        row = {"id": "105", "side": "SELL", "quantity": 1, "symbol": "QKVQ",
+               "contract_id_ex": "923535199@SMART", "limit_price": 22.45,
+               "order_type": "LIMIT", "tif": "DAY",
+               "creation_time": "2026-10-27T19:06:54.879Z",
+               "expiration": "2026-11-03T19:06:54.879Z"}
+        create = {"record_type": "order_instruction_event", "payload": {
+            "cycle_id": "hood", "operation": "create",
+            "verified_present": True, "instruction_id": "105",
+            "instruction": {"contract_id_ex": "923535199@SMART",
+                            "side": "SELL", "quantity": 1},
+            "result": {"id": "105",
+                       "creation_time": "2026-10-27T19:06:54.879Z"}}}
+        return [
+            {"record_type": "cycle_stage", "payload": {
+                "cycle_id": "hood", "stage_id": "portfolio", "output": {
+                    "snapshot": {"as_of": "2026-10-27T19:14:00Z",
+                                 "order_instructions": [row]}}}},
+            cycle_receipt("hood", status="recommended",
+                          at="2026-10-27T19:14:00Z"),
+            create,
+            *[record for cycle_id, as_of in reads
+              for record in accepted_read(cycle_id, [], as_of=as_of)],
+        ]
+
+    def test_a_staged_instruction_is_staged_in_ibkr(self):
+        [row] = summarise(self.records())["open"]
+        self.assertEqual(row["instruction_state"], "staged")
+        self.assertTrue(row["staged_in_ibkr"])
+        self.assertIn("only staged ones are staged_in_ibkr",
+                      summarise(self.records())["what_this_means"])
+
+    def test_a_gone_instruction_is_not_transmittable(self):
+        [row] = summarise(self.records(
+            ("digest", "2026-10-27T20:56:28Z")))["open"]
+        self.assertEqual(row["instruction_state"], "absent_from_listing")
+        self.assertFalse(row["staged_in_ibkr"])
+        self.assertEqual(row["ibkr_instruction_ids"], ["105"])
+
+
+def follow_up(recommendation_id, instruction_id, to_state, *,
+              from_state="unknown", cycle_id="sessprep1"):
+    """An INSTRUCTION FOLLOW-UP row as admission persists it."""
+    return {"record_type": "lifecycle_event",
+            "caused_by": [f"cycle-receipt:{cycle_id}"],
+            "payload": {
+                "recommendation_id": recommendation_id,
+                "event_id": (f"lifecycle:instruction-{instruction_id}-"
+                             f"{to_state}-{cycle_id}"),
+                "from_state": from_state, "to_state": to_state,
+                "evidence_ids": [],
+                "metadata": {"ibkr_instruction_id": instruction_id},
+                "evidence": [{"tool": "operator confirmation",
+                              "result": "I rejected it"}]}}
+
+
+def created(recommendation_id, instruction_id):
+    """The lifecycle row a verified create writes (run_host_cycle)."""
+    event_id = (f"lifecycle:{recommendation_id}:instruction_created:"
+                f"{instruction_id}")
+    return {"record_type": "lifecycle_event",
+            "caused_by": [f"cycle-receipt:{recommendation_id}"],
+            "payload": {
+                "recommendation_id": recommendation_id,
+                "event_id": event_id, "from_state": "recommended",
+                "to_state": "instruction_created", "evidence_ids": [],
+                "metadata": {"ibkr_instruction_id": instruction_id}}}
+
+
+class EndedInstructionsResolveTheRecommendationTests(unittest.TestCase):
+    """Desk validation round 8, L46: qkvqpremium1 (instruction 105) stayed
+    open after the operator's rejection was journaled, because the row the
+    Mac's own hint gave said from_state unknown and the chain was at
+    instruction_created."""
+
+    def test_the_live_105_sequence_is_resolved(self):
+        records = [
+            *InstructionStateFromCardsTests().records(
+                ("digest", "2026-10-27T20:56:28Z")),
+            created("hood", "105"),
+        ]
+        [row] = summarise(records)["open"]
+        self.assertEqual(row["instruction_state"], "absent_from_listing")
+        records.append(follow_up("hood", "105", "rejected"))
+        summary = summarise(records)
+        self.assertEqual((summary["count"], summary["open"]), (0, []))
+
+    def test_a_resolving_row_by_id_needs_no_card_states(self):
+        records = [receipt("hood"), create_event("hood", "105"),
+                   created("hood", "105")]
+        for to_state, still_open in (("unknown", True), ("rejected", False),
+                                     ("deleted", False), ("expired", False)):
+            with self.subTest(to_state):
+                rows = open_recommendations(
+                    [*records, follow_up("hood", "105", to_state)])
+                self.assertEqual(bool(rows), still_open)
+
+    def test_every_end_state_on_the_cards_resolves_it(self):
+        for state, still_open in (
+                ("filled", False), ("deleted", False), ("expired", False),
+                ("rejected", False), ("order_ended_unfilled", False),
+                ("transmitted", True), ("staged", True),
+                ("absent_from_listing", True), ("unknown", True)):
+            with self.subTest(state):
+                rows = open_recommendations(
+                    [staged_receipt("a", "105")], instruction_states={
+                        "a": [{"instruction_id": "105", "state": state}]})
+                self.assertEqual(bool(rows), still_open)
+
+    def test_every_instruction_must_end(self):
+        """A roll leg still live keeps the roll open; an id another
+        recommendation reused never speaks for this one."""
+        roll = [receipt("roll"), create_event("roll", "4001"),
+                create_event("roll", "4002")]
+        cases = {
+            "one_leg": ([follow_up("roll", "4001", "rejected")], {}, True),
+            "other_leg_live_on_the_card": (
+                [follow_up("roll", "4001", "rejected")],
+                {"roll": [{"instruction_id": "4002", "state": "staged"}]},
+                True),
+            "reused_id_elsewhere": (
+                [follow_up("other", "4001", "rejected"),
+                 follow_up("other", "4002", "rejected")], {}, True),
+            "both_legs": (
+                [follow_up("roll", "4001", "rejected")],
+                {"roll": [{"instruction_id": "4002", "state": "deleted"}]},
+                False),
+        }
+        for name, (extra, states, still_open) in cases.items():
+            with self.subTest(name):
+                rows = open_recommendations(
+                    [*roll, *extra], instruction_states=states)
+                self.assertEqual(bool(rows), still_open)

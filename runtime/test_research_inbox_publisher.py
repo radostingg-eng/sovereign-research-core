@@ -76,7 +76,11 @@ class ResearchInboxPublisherTests(unittest.TestCase):
         git(self.profile, "config", "user.name", "test")
         git(self.profile, "config", "user.email", "test@example.com")
         (self.profile / "README.md").write_text("profile\n")
-        git(self.profile, "add", "README.md")
+        (self.profile / "prompts").mkdir()
+        (self.profile / "prompts" / "host-standing-schedule.md").write_bytes(
+            (Path(__file__).resolve().parents[1] / "prompts" / "host-standing-schedule.md").read_bytes()
+        )
+        git(self.profile, "add", "README.md", "prompts")
         git(self.profile, "commit", "-m", "initial")
         git(self.profile, "push", "-u", "origin", "main")
 

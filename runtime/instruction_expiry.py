@@ -1,11 +1,13 @@
 """Detect expiring saved instructions and persist standing host decisions."""
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from .audit_store import AuditJournal
+from .instruction_evidence_cutover import instruction_evidence_cutover_applies
 from .timestamps import effective_as_of, parse_iso_timestamp
 from .tool_provenance import resolve_tool_call
 
@@ -27,6 +29,20 @@ _ROW_FIELDS = frozenset({
     "evidence",
     "supersedes_decision_id",
 })
+# #930: the brief named two of these keys and the host wrote only those, so
+# FEEDBACK carries the whole row while a decision is needed.
+ROW_TEMPLATE = {
+    "decision_id": "new id: letters, digits, ._:-",
+    "instruction_id": "from the item",
+    "observed_expiration": "from the item",
+    "decision": "let_expire | delete (delete, get) | recreate (delete, create, get)",
+    "rationale": "at most 600 characters",
+    "pre_read_tool_call_id": "this run's saved-instructions read",
+    "activity_indexes": "those order_instruction_activity rows; [] for let_expire",
+    "replacement_instruction_id": "recreate's new id, else null",
+    "evidence": ["finding:<id> or stage:<id> of this candidate"],
+    "supersedes_decision_id": "the item's decision_id when recorded, else null",
+}
 
 
 def _text(value: Any) -> str:
@@ -265,6 +281,138 @@ def _post_read_ids(row: Mapping[str, Any]) -> set[str]:
     }
 
 
+_ORDER_TYPE_ALIASES = {"LMT": "LIMIT", "MKT": "MARKET"}
+_ERROR_RESULT_KEYS = frozenset({"error", "errors", "error_message"})
+
+
+def _contract_key(value: Mapping[str, Any]) -> str:
+    """The broker contract (single or combo) without exchange suffixes."""
+    for field in (
+        "contract_id_ex", "contractIdEx", "contract_id", "contractId", "conid",
+    ):
+        raw = value.get(field)
+        if raw is not None and not isinstance(raw, bool) and str(raw).strip():
+            return re.sub(r"@[^/,]+", "", str(raw).strip()).casefold()
+    return ""
+
+
+def _order_terms(value: Any) -> tuple[str, str, float, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    side = _text(value.get("side") or value.get("action")).upper()
+    side = "BUY" if side.startswith("BUY") else (
+        "SELL" if side.startswith("SELL") else "")
+    order_type = _text(
+        value.get("order_type") or value.get("orderType")).upper()
+    order_type = _ORDER_TYPE_ALIASES.get(order_type, order_type)
+    quantity = value.get("quantity")
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, (int, float))
+        or not math.isfinite(quantity) or quantity <= 0
+    ):
+        return None
+    contract = _contract_key(value)
+    if not (contract and side and order_type):
+        return None
+    return contract, side, float(quantity), order_type
+
+
+def same_order_terms(original: Any, request: Any) -> bool:
+    """Contract, side, quantity and order type all present and equal."""
+    terms = _order_terms(original)
+    return terms is not None and terms == _order_terms(request)
+
+
+def _deletes_exactly(activity: Mapping[str, Any], instruction_id: str) -> bool:
+    """The delete row's request, row and result name ``instruction_id`` and
+    the result reports no error."""
+    request = activity.get("request")
+    request = request if isinstance(request, Mapping) else {}
+    result = activity.get("result")
+    if not isinstance(result, Mapping) or any(
+        _text(key).lower() in _ERROR_RESULT_KEYS for key in result
+    ):
+        return False
+    named = [
+        _text(request.get("id") or request.get("instruction_id")
+              or request.get("order_instruction_id")),
+        _text(activity.get("instruction_id")
+              or result.get("instruction_id") or result.get("id")),
+    ]
+    for value in (result.get("instruction_id"), result.get("id")):
+        if _text(value):
+            named.append(_text(value))
+    return all(value == instruction_id for value in named)
+
+
+def _prior_listing_row(
+    records: Sequence[Mapping[str, Any]],
+    data: Mapping[str, Any],
+    key: tuple[str, str],
+    cycle_at: datetime | None,
+) -> Mapping[str, Any] | None:
+    """The instruction row of the latest accepted saved-instructions read
+    before this cycle's as_of, if that read is within EXPIRY_WINDOW of it,
+    lists exactly ``key`` and was taken before the expiration."""
+    from .decision_cards import _accepted_saved_instruction_reads
+
+    expiration = parse_iso_timestamp(key[1])
+    if (
+        cycle_at is None or cycle_at.tzinfo is None
+        or expiration is None or expiration.tzinfo is None
+    ):
+        return None
+    cycle_id = _text(data.get("cycle_id"))
+    earlier = [
+        read for read in _accepted_saved_instruction_reads(records)
+        if read["cycle_id"] != cycle_id and read["at"] is not None
+        and read["at"] < cycle_at
+    ]
+    if not earlier:
+        return None
+    latest = max(earlier, key=lambda read: (read["at"], read["position"]))
+    if cycle_at - latest["at"] > EXPIRY_WINDOW or expiration <= latest["at"]:
+        return None
+    return next((
+        row for row in latest["rows"]
+        if (_instruction_id(row), _instruction_expiration(row)) == key
+    ), None)
+
+
+def expiry_decision_original(
+    row: Mapping[str, Any],
+    *,
+    data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """The saved instruction an expiry decision acts on: this run's
+    saved-instructions read, else (after instruction_evidence_cutover, for
+    a delete or recreate whose first activity deletes exactly that id) the
+    latest accepted read before this cycle (``_prior_listing_row``)."""
+    key = (_text(row.get("instruction_id")),
+           _text(row.get("observed_expiration")))
+    observation = _saved_instruction_observation(data)
+    for instruction in (observation[1] if observation else ()):
+        if (_instruction_id(instruction),
+                _instruction_expiration(instruction)) == key:
+            return instruction
+    if (
+        row.get("decision") not in {"delete", "recreate"}
+        or not instruction_evidence_cutover_applies(data)
+    ):
+        return None
+    activities, problems = _activity_rows(data, row.get("activity_indexes"))
+    if (
+        problems or not activities
+        or _text(activities[0].get("operation")).lower() != "delete"
+        or not _deletes_exactly(activities[0], key[0])
+    ):
+        return None
+    return _prior_listing_row(
+        records, data, key, parse_iso_timestamp(effective_as_of(data)))
+
+
 def _evidence_anchors(data: Mapping[str, Any]) -> set[str]:
     anchors = {
         f"stage:{_text(stage.get('stage_id'))}"
@@ -285,7 +433,9 @@ def validate_instruction_expiry_decisions(
     data: Mapping[str, Any],
     records: Sequence[Mapping[str, Any]],
 ) -> list[str]:
-    if rows is None:
+    if rows is None or rows == []:
+        # An empty list decides nothing; it must not refuse a focused
+        # (schema 5) run (earningsgapmechanics1, 2026-10-25).
         return []
     if not isinstance(rows, list):
         return ["instruction_expiry_decisions_must_be_a_list"]
@@ -336,7 +486,13 @@ def validate_instruction_expiry_decisions(
                 f"instruction_expiry_decision_duplicate_instruction:{index}"
             )
         seen_keys.add(key)
-        if key not in observed_rows:
+        decision = row.get("decision")
+        # instruction_evidence_cutover (L13): a host that deletes or
+        # recreates commits the FINAL get as its saved-instructions read
+        # (Part B B6), so the instruction it removed may only be in the
+        # latest earlier accepted read (expiry_decision_original).
+        if key not in observed_rows and expiry_decision_original(
+                row, data=data, records=records) is None:
             errors.append(f"{prefix}:current_instruction")
         expiration = parse_iso_timestamp(expiration_text)
         if expiration is None:
@@ -346,7 +502,6 @@ def validate_instruction_expiry_decisions(
             and expiration - cycle_at > EXPIRY_WINDOW
         ):
             errors.append(f"{prefix}:outside_window")
-        decision = row.get("decision")
         if decision not in DECISIONS:
             errors.append(f"{prefix}:decision")
         rationale = _text(row.get("rationale"))
@@ -607,16 +762,15 @@ def instruction_expiry_summary(
             "decision": decision.get("decision"),
             "decision_status": "terminal_observation_pending_review",
         })
+    needed = sum(row["decision_status"] == "decision_needed" for row in items)
     return {
+        **({"row_template": dict(ROW_TEMPLATE)} if needed else {}),
         "enforcement": "advisory_until_success_gate",
         "decision_window_hours": int(
             EXPIRY_WINDOW.total_seconds() // 3600
         ),
         "due_count": len(current),
-        "decision_needed_count": sum(
-            row["decision_status"] == "decision_needed"
-            for row in items
-        ),
+        "decision_needed_count": needed,
         "active_decision_count": len(active),
         "items": items[:limit],
         "not_shown": max(0, len(items) - limit),

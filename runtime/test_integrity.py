@@ -1,5 +1,4 @@
 import json
-import time
 import unittest
 from io import StringIO
 from unittest.mock import patch
@@ -496,9 +495,20 @@ class AdoptionPrecisionTests(unittest.TestCase):
         # rglob the whole system temp directory and hang.
         with TemporaryDirectory() as tmp:
             root = self._pkg(tmp, {"__init__.py": "", "mod.py": "X = 1\n"})
-            start = time.monotonic()
-            check_runtime_adoption(root)
-            self.assertLess(time.monotonic() - start, 10.0)
+            expected_root = Path(__file__).resolve().parents[1]
+            visited = []
+
+            def bounded_walk(path, pattern):
+                visited.append((path.resolve(), pattern))
+                if path.resolve() != expected_root:
+                    raise AssertionError(f"adoption searched outside repository: {path}")
+                return iter(())
+
+            with patch.object(Path, "rglob", bounded_walk):
+                failures = check_runtime_adoption(root)
+
+            self.assertEqual(visited, [(expected_root, "*.json")])
+            self.assertEqual([failure.key for failure in failures], ["mod"])
 
     def test_cli_entry_points_finds_the_documented_invocations(self):
         # Guards the CLI-adoption path itself against silent regressions.
@@ -679,6 +689,96 @@ class OrphansAreKeyedByRootCauseTests(unittest.TestCase):
         after = self.idents(records + [second])
         self.assertNotIn("chain:orphan:second-break", before)
         self.assertIn("chain:orphan:second-break", after)
+
+
+def _unshared_orphan_origin(record, by_hash, reachable, memo=None):
+    """order_chain's per-record walk before the shared memo (#416), verbatim."""
+    current = record
+    visited = set()
+    while True:
+        if id(current) in visited:
+            return current, "orphan_cycle"
+        visited.add(id(current))
+        prev = current.get("prev_hash")
+        if prev is None:
+            return current, "orphan_second_root"
+        parent = by_hash.get(str(prev))
+        if parent is None:
+            return current, "orphan_broken_link"
+        if id(parent) in reachable:
+            return parent, "orphan_forked_from"
+        current = parent
+
+
+class OrphanAttributionMemoTests(unittest.TestCase):
+    """Sharing walk results across orphans must not change any finding.
+
+    Attributing a long stranded lineage walked every orphan back to its
+    break separately, which is quadratic: about 15,000 walks and 9 s per
+    host-cycle process when a caller orders a filtered subset of the
+    journal (#416).
+    """
+
+    def random_records(self, rng):
+        records = []
+        for index in range(rng.randint(1, 40)):
+            roll = rng.random()
+            if roll < 0.15 or not records:
+                prev = None
+            elif roll < 0.25:
+                prev = f"{rng.randint(0, 9):064x}"
+            else:
+                prev = rng.choice(records)["record_hash"]
+            records.append({"record_id": f"r{index}", "prev_hash": prev,
+                            "record_hash": f"h{index}"})
+        for _ in range(rng.randint(0, 3)):
+            # Cycles: point an earlier record at a later one.
+            first, second = sorted(rng.sample(range(len(records)), 2)) \
+                if len(records) > 1 else (0, 0)
+            records[first]["prev_hash"] = records[second]["record_hash"]
+        for _ in range(rng.randint(0, 2)):
+            # Duplicate hashes, duplicate objects and equal-content copies.
+            source = rng.choice(records)
+            kind = rng.random()
+            if kind < 0.33:
+                records.append(source)
+            elif kind < 0.66:
+                records.append(dict(source))
+            else:
+                records.append(dict(source, record_id=f"x{len(records)}"))
+        rng.shuffle(records)
+        return records
+
+    def outcome(self, records):
+        ordered, failures = order_chain(records)
+        return ([id(r) for r in ordered],
+                [(f.ident, f.detail) for f in failures])
+
+    def test_findings_match_the_unshared_walk(self):
+        import random
+
+        rng = random.Random(416)
+        for _ in range(3000):
+            records = self.random_records(rng)
+            shared = self.outcome(records)
+            with patch("runtime.integrity._orphan_origin",
+                       _unshared_orphan_origin):
+                unshared = self.outcome(records)
+            self.assertEqual(shared, unshared, records)
+
+    def test_long_stranded_lineage_is_attributed_to_its_break(self):
+        root = make_record("root", "note", "t", {}, (), None)
+        broken = make_record("broken", "note", "t", {}, (), "f" * 64)
+        records, parent = [root, broken], broken
+        for index in range(3000):
+            child = make_record(f"c{index}", "note", "t", {}, (),
+                                parent["record_hash"])
+            records.append(child)
+            parent = child
+        _, failures = order_chain(records)
+        self.assertEqual([f.ident for f in failures],
+                         ["chain:orphan:broken",
+                          "chain:orphan_broken_link:broken"])
 
 
 class BaselineTracksRootCausesTests(unittest.TestCase):

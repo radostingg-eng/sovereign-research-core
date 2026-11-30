@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -200,7 +201,7 @@ class OperationalReliabilityTests(unittest.TestCase):
         self.append_receipt("c1")
         self.append_refusal("cycle-bad.json", pass_id="pass-one")
         self.append_receipt("c2")
-        rows = self.journal.read()
+        rows = copy.deepcopy(self.journal.read())
         timestamps = [
             "2026-09-17T15:00:00Z",
             "2026-09-17T15:01:00Z",
@@ -228,6 +229,8 @@ class OperationalReliabilityTests(unittest.TestCase):
         for cycle_id, writer, stages in (
             ("primary", "local_primary", ["local_primary"]),
             ("fallback", "github_fallback", ["github_fallback"]),
+            ("azure", "azure_fallback", ["azure_fallback"]),
+            ("event", "github_event", ["github_event"]),
             (
                 "mixed", "github_fallback",
                 ["local_primary", "github_fallback", "github_fallback"],
@@ -247,18 +250,19 @@ class OperationalReliabilityTests(unittest.TestCase):
 
         score = self.score()
         provenance = score["executor_provenance"]
-        self.assertEqual(provenance["complete_receipts"], 4)
+        self.assertEqual(provenance["complete_receipts"], 6)
         self.assertEqual(provenance["provenance"], "runner_reported")
         self.assertIn(
             "do not independently prove launchd",
             provenance["what_this_means"],
         )
         self.assertEqual(provenance["primary_only"], 1)
-        self.assertEqual(provenance["fallback_only"], 1)
+        # The Actions event executor is not the Mac: never primary_only.
+        self.assertEqual(provenance["fallback_only"], 3)
         self.assertEqual(provenance["mixed"], 1)
         self.assertEqual(provenance["unknown"], 1)
-        self.assertEqual(provenance["fallback_involved"], 2)
-        self.assertEqual(provenance["queue_latency_seconds"]["measured_count"], 3)
+        self.assertEqual(provenance["fallback_involved"], 4)
+        self.assertEqual(provenance["queue_latency_seconds"]["measured_count"], 5)
         self.assertEqual(provenance["queue_latency_seconds"]["median"], 60.0)
         self.assertEqual(provenance["queue_latency_seconds"]["unknown_count"], 1)
 
@@ -546,7 +550,7 @@ class OperationalReliabilityTests(unittest.TestCase):
 
     def test_current_receipt_validation_failures_remain_visible(self):
         self.append_receipt("c1")
-        rows = self.journal.read()
+        rows = copy.deepcopy(self.journal.read())
         rows[0]["payload"]["receipt_hash"] = "broken"
 
         score = operational_reliability(rows, journal_path=self.path)

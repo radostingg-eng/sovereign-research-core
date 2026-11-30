@@ -5,7 +5,7 @@ itself to. Until now they were prose: nothing executed them. This module
 makes the mechanically-checkable subset executable, and exits non-zero
 when one fails.
 
-    cd sovereign-research && python3 -m runtime.integrity
+    cd <profile> && python3 -m runtime.integrity
 
 Design notes that are easy to get wrong:
 
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from .profile_paths import code_root, profile_root
 import ast
+from collections import Counter
 import json
 import re
 import sys
@@ -109,14 +110,26 @@ def load_journal_records(audit_dir: Path | None = None) -> list[dict[str, Any]]:
     """Every JSONL record under audit/, in arbitrary order."""
     audit_dir = audit_dir or AUDIT_DIR
     records: list[dict[str, Any]] = []
-    for path in sorted(audit_dir.glob("*.jsonl")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path.name}:{lineno}: invalid JSON: {exc}") from exc
+    for path in journal_shard_paths(audit_dir):
+        records.extend(parse_journal_text(path, path.read_text(encoding="utf-8")))
+    return records
+
+
+def journal_shard_paths(audit_dir: Path) -> list[Path]:
+    """The shard files load_journal_records reads, in the order it reads them."""
+    return sorted(audit_dir.glob("*.jsonl"))
+
+
+def parse_journal_text(path: Path, text: str) -> list[dict[str, Any]]:
+    """Parse one shard's text exactly as load_journal_records does."""
+    records: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path.name}:{lineno}: invalid JSON: {exc}") from exc
     return records
 
 
@@ -187,11 +200,12 @@ def order_chain(records: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             str(r.get("record_hash")): r for r in records if r.get("record_hash")
         }
         reachable = {id(r) for r in ordered}
+        origins: dict[int, tuple[dict[str, Any], str]] = {}
         emitted: set[str] = set()
         for record in records:
             if id(record) in seen:
                 continue
-            origin, kind = _orphan_origin(record, by_hash, reachable)
+            origin, kind = _orphan_origin(record, by_hash, reachable, origins)
             if origin is record:
                 ident_key, defect = _rid(record), "orphan"
                 detail = "orphan: unreachable from the chain root"
@@ -207,29 +221,55 @@ def order_chain(records: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]]
 
 
 def _orphan_origin(record: dict[str, Any], by_hash: dict[str, dict[str, Any]],
-                   reachable: set[int]) -> tuple[dict[str, Any], str]:
+                   reachable: set[int],
+                   memo: dict[int, tuple[dict[str, Any], str]] | None = None,
+                   ) -> tuple[dict[str, Any], str]:
     """Walk back to whatever actually broke this record's path to the root.
 
     Two outcomes. Reaching an unresolvable prev_hash means a broken LINK,
     and that record is the origin. Reaching a record that IS on the chain
     means the path exists but was not taken -- order_chain follows a single
     successor, so a fork strands the branch it did not walk.
+
+    memo (keyed by id, shared across one order_chain call) makes attributing
+    a whole stranded lineage linear instead of quadratic. Every record on a
+    walk has the walk's answer, except records ON a prev_hash cycle: a walk
+    started there revisits its own start first, so each is its own origin.
     """
+    if memo is None:
+        memo = {}
+    path: list[dict[str, Any]] = []
+    position: dict[int, int] = {}
     current = record
-    visited: set[int] = set()
     while True:
-        if id(current) in visited:
-            return current, "orphan_cycle"
-        visited.add(id(current))
+        known = memo.get(id(current))
+        if known is not None:
+            answer = known
+            break
+        if id(current) in position:
+            start = position[id(current)]
+            for member in path[start:]:
+                memo[id(member)] = (member, "orphan_cycle")
+            del path[start:]
+            answer = (current, "orphan_cycle")
+            break
+        position[id(current)] = len(path)
+        path.append(current)
         prev = current.get("prev_hash")
         if prev is None:
-            return current, "orphan_second_root"
+            answer = (current, "orphan_second_root")
+            break
         parent = by_hash.get(str(prev))
         if parent is None:
-            return current, "orphan_broken_link"
+            answer = (current, "orphan_broken_link")
+            break
         if id(parent) in reachable:
-            return parent, "orphan_forked_from"
+            answer = (parent, "orphan_forked_from")
+            break
         current = parent
+    for member in path:
+        memo[id(member)] = answer
+    return memo[id(record)]
 
 
 def _rid(record: dict[str, Any]) -> str:
@@ -756,7 +796,28 @@ def superseded_defects(records: Sequence[dict[str, Any]]) -> set[tuple[str, str]
     return retired
 
 
-def run_all(records: list[dict[str, Any]] | None = None) -> list[Failure]:
+def check_privacy_boundary(
+    records: Sequence[dict[str, Any]], root: Path | None = None,
+    tally: Counter | None = None,
+) -> list[Failure]:
+    """No newly emitted prohibited account field or misplaced exception
+    (runtime/privacy_boundary.py, docs/PRIVACY_BOUNDARY.md).
+
+    Reads only. Records stamped before ENFORCED_FROM (the account-data
+    cutover) are counted, never failed, so admission and history replay are
+    unchanged before it. ``tally`` receives the scanned, allowed-exception
+    and pre-enforcement violation counts."""
+    from .privacy_boundary import integrity_findings
+
+    findings, counts = integrity_findings(records, root or ROOT)
+    if tally is not None:
+        tally.update(counts)
+    return [Failure("privacy", key, detail, defect=defect)
+            for key, detail, defect in findings]
+
+
+def run_all(records: list[dict[str, Any]] | None = None,
+            privacy_tally: Counter | None = None) -> list[Failure]:
     records = load_journal_records() if records is None else records
     failures: list[Failure] = []
     failures += check_state_integrity()
@@ -771,6 +832,12 @@ def run_all(records: list[dict[str, Any]] | None = None) -> list[Failure]:
     failures += check_supersession_records(records)
     failures += check_journal_not_truncated(records)
     failures += check_schema_versions()
+    failures += check_privacy_boundary(records, tally=privacy_tally)
+    from .journal_recovery import recovery_errors
+    failures.extend(
+        Failure("recovery", record_id, error, defect="invalid")
+        for record_id, error in recovery_errors(records, ROOT)
+    )
     retired = superseded_defects(records)
     return [f for f in failures if (f.key, f.defect) not in retired]
 
@@ -901,19 +968,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL  journal unreadable: {exc}")
         return 1
 
-    failures = run_all(records)
+    privacy = Counter()
+    failures = run_all(records, privacy_tally=privacy)
     baseline = load_baseline()
     new, stale = apply_baseline(failures, baseline)
     grandfathered = [f for f in failures if f.ident in baseline]
 
     print(f"records checked: {len(records)}")
     for check in ("state", "path", "hash_format", "record", "chain",
-                  "causal", "adoption", "scheduler"):
+                  "causal", "adoption", "scheduler", "privacy"):
         hits = [f for f in new if f.check == check]
         status = "FAIL" if hits else "ok"
         print(f"  {status:4} {check}")
         for failure in hits:
             print(f"         {failure.key}: {failure.detail}")
+
+    # Not capped: every record carrying an allowed exception is counted.
+    print(f"  privacy boundary: {privacy['records']} records scanned, "
+          f"{privacy['allowed_exception_records']} with allowed exceptions, "
+          f"{privacy['violating_records_before_enforcement']} violating "
+          f"before enforcement")
 
     if grandfathered:
         print(f"\ngrandfathered ({len(grandfathered)}), see integrity_baseline.json:")

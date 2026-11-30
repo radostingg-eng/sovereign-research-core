@@ -11,6 +11,7 @@ from .profile_paths import (
     ProfileEscape,
     code_root,
     is_split,
+    local_state_dir,
     profile_path,
     profile_root,
     resolve,
@@ -59,6 +60,10 @@ class UnsetBehavesLikeBeforeTests(unittest.TestCase):
 
     def test_unsplit_checkout_reports_itself_as_unsplit(self):
         self.assertFalse(is_split())
+
+    def test_host_local_state_keeps_its_home_default(self):
+        base = Path(tempfile.mkdtemp(prefix="sovereign-private-"))
+        self.assertEqual(local_state_dir(base), base)
 
     def test_an_empty_value_is_treated_as_unset(self):
         os.environ[PROFILE_DIR_ENV] = "   "
@@ -167,6 +172,36 @@ class TwoProfilesStayIsolatedTests(unittest.TestCase):
         os.environ[PROFILE_DIR_ENV] = str(self.a)
         with self.assertRaises(ProfileEscape):
             resolve(f"../{self.b.name}/audit/journal.jsonl")
+
+    def test_host_local_private_state_is_never_shared(self):
+        # The private book, Flex spool and caches live outside git; two
+        # profiles under one OS user must not read each other's.
+        base = Path(tempfile.mkdtemp(prefix="sovereign-private-"))
+        os.environ[PROFILE_DIR_ENV] = str(self.a)
+        for_a = local_state_dir(base)
+        os.environ[PROFILE_DIR_ENV] = str(self.b)
+        for_b = local_state_dir(base)
+
+        self.assertNotEqual(for_a, for_b)
+        self.assertTrue(for_a.is_relative_to(base / "profiles"))
+        self.assertTrue(for_b.is_relative_to(base / "profiles"))
+
+    def test_the_private_book_follows_the_attached_profile(self):
+        from .held_quantities import PRIVATE_ROOT_ENV, private_root
+
+        saved = os.environ.pop(PRIVATE_ROOT_ENV, None)
+        try:
+            os.environ[PROFILE_DIR_ENV] = str(self.a)
+            for_a = private_root()
+            os.environ[PROFILE_DIR_ENV] = str(self.b)
+            self.assertNotEqual(for_a, private_root())
+            os.environ[PRIVATE_ROOT_ENV] = str(self.a / "explicit")
+            self.assertEqual(private_root(), self.a / "explicit")
+        finally:
+            if saved is None:
+                os.environ.pop(PRIVATE_ROOT_ENV, None)
+            else:
+                os.environ[PRIVATE_ROOT_ENV] = saved
 
 
 if __name__ == "__main__":

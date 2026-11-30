@@ -21,14 +21,7 @@
   "as_of": "2026-09-17T16:00:00Z",
   "order_submission_used": false,
   "order_instructions": [],
-  "snapshot": {
-    "net_liquidation_value": 1000.0,
-    "cash": 10.0,
-    "positions": [],
-    "open_orders": [],
-    "trades": [],
-    "order_instructions": []
-  },
+  "snapshot": {},
   "findings": [
     {
       "id": "x",
@@ -47,7 +40,18 @@
       "material_premise": null,
       "rationale": "No decision-material falsifiable premise requires a new forecast in this example cycle.",
       "forecast_ids": []
-    }
+    },
+    "change_conditions": [
+      {
+        "id": "cond-example",
+        "condition": "Fresh evidence materially changes a stated decision premise.",
+        "observation_rule": "Re-check the cited evidence and compare it with the decision premise.",
+        "evidence": [
+          "finding:x"
+        ]
+      }
+    ],
+    "change_condition_reviews": []
   },
   "market_sessions": {
     "observed_at": "2026-09-17T16:00:00Z",
@@ -208,7 +212,7 @@
       },
       {
         "candidate_id": "value_alternative",
-        "instrument": "ADBE",
+        "instrument": "QQQQ",
         "strategy_family": "quality_at_discount",
         "trigger": "Recent earnings.",
         "selected": false,
@@ -387,13 +391,23 @@
   "evidence_calls": [
     {
       "producer": "portfolio",
-      "tool_call_id": "semantic-portfolio",
-      "action": "get_portfolio",
+      "tool_call_id": "portfolio-attestation",
+      "action": "get_account_positions",
       "arguments": {},
+      "capture_origin": "host_attestation",
       "result": {
-        "net_liquidation_value": 1000.0,
-        "cash": 10.0,
-        "positions": []
+        "attestation_schema_version": 2,
+        "positions_scope": "attention",
+        "position_count": 40,
+        "cash_pct": 4.0,
+        "positions": [
+          {
+            "symbol": "XYZ",
+            "asset_class": "STK",
+            "side": "long",
+            "weight_pct": 1.5
+          }
+        ]
       },
       "observed_at": "2026-09-17T16:00:00Z"
     },
@@ -409,22 +423,26 @@
     },
     {
       "producer": "account_orders",
-      "tool_call_id": "semantic-orders",
+      "tool_call_id": "account-orders-attestation",
       "action": "get_account_orders",
       "arguments": {},
       "result": {
+        "attestation_schema_version": 1,
         "orders": []
       },
+      "capture_origin": "host_attestation",
       "observed_at": "2026-09-17T16:00:00Z"
     },
     {
       "producer": "account_trades",
-      "tool_call_id": "semantic-trades",
+      "tool_call_id": "account-trades-attestation",
       "action": "get_account_trades",
       "arguments": {},
       "result": {
+        "attestation_schema_version": 1,
         "trades": []
       },
+      "capture_origin": "host_attestation",
       "observed_at": "2026-09-17T16:00:00Z"
     },
     {

@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -107,6 +108,70 @@ class ProductionHostExecutorTests(unittest.TestCase):
         )
         self.assertEqual(receipt["decision_repetition"], repetition)
 
+    def test_receipt_leaves_out_change_conditions_admission_dropped(self):
+        """cycle-20261029T145500Z-syn19: admission dropped a change
+        condition without observation_rule (a warning), the decision stage
+        kept its copy and the receipt refused the cycle after the host had
+        saved an IBKR instruction. The resumed run journals the receipt."""
+        row = {"id": "live-quote-check", "evidence": ["finding:x"],
+               "condition": "Refresh both leg quotes before transmission."}
+        handlers = self.handlers([])
+        decide = handlers["decision"]
+
+        def decision(job, context, dependencies):
+            return {**decide(job, context, dependencies),
+                    "change_conditions": [dict(row)]}
+        handlers["decision"] = decision
+
+        def run(**overrides):
+            return self.executor.run(
+                jobs=self.jobs, handlers=handlers,
+                context={"snapshot_id": "snapshot-test"},
+                cycle_id="cycle-test", run_id="run-test",
+                started_at="2026-01-01T00:00:00+00:00",
+                host_claim="Executed the three stages through real host "
+                           "handlers and persisted each checkpoint.",
+                self_improvement=SELF_IMPROVEMENT, **overrides)
+        # Before the fix the receipt took the stage's copy and refused.
+        with self.assertRaisesRegex(
+                ValueError, "invalid_cycle_receipt:"
+                "invalid_decision_change_condition_fields:0"):
+            run()
+        stages = [r for r in self.journal.read()
+                  if r["record_type"] == "cycle_stage"]
+        self.assertEqual(len(stages), 3)
+        # The next pass resumes the persisted stages, copy included.
+        _result, receipt, state = run(admitted_decision={
+            "status": "wait", "change_conditions": None})
+        self.assertEqual(state.reused_stage_ids,
+                         tuple(job.agent_id for job in self.jobs))
+        self.assertEqual(receipt["status"], "completed")
+        self.assertNotIn("decision_change_conditions", receipt)
+        self.assertNotIn("decision_change_condition_reviews", receipt)
+        receipts = [r for r in self.journal.read()
+                    if r["record_type"] == "cycle_receipt"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(validate_audit_receipt_record(receipts[0]), [])
+
+    def test_admitted_change_conditions_stay_on_the_receipt(self):
+        row = {"id": "c1", "condition": "Results change the thesis.",
+               "observation_rule": "Read the next filing.",
+               "evidence": ["finding:x"]}
+        handlers = self.handlers([])
+        decide = handlers["decision"]
+        handlers["decision"] = lambda job, context, dependencies: {
+            **decide(job, context, dependencies),
+            "change_conditions": [dict(row)]}
+        _result, receipt, _state = self.executor.run(
+            jobs=self.jobs, handlers=handlers,
+            context={"snapshot_id": "snapshot-test"}, cycle_id="cycle-test",
+            run_id="run-test", started_at="2026-01-01T00:00:00+00:00",
+            host_claim="Executed the three stages through real host handlers "
+                       "and persisted each checkpoint.",
+            self_improvement=SELF_IMPROVEMENT,
+            admitted_decision={"status": "wait", "change_conditions": [row]})
+        self.assertEqual(receipt["decision_change_conditions"], [row])
+
     def test_restart_reuses_all_stage_records_without_rerunning_handlers(self):
         first_calls = []
         self.run_cycle(first_calls)
@@ -121,7 +186,7 @@ class ProductionHostExecutorTests(unittest.TestCase):
 
     def test_invalid_predecessor_blocks_start(self):
         self.run_cycle([])
-        records = self.journal.read()
+        records = copy.deepcopy(self.journal.read())
         receipt = next(r for r in records if r["record_type"] == "cycle_receipt")
         receipt["payload"]["host"]["cognitive_execution_claim"] = "tampered"
         self.journal.path.write_text("\n".join(

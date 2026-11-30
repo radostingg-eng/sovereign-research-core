@@ -28,3 +28,15 @@ __pycache__/
 /OPERATOR_PREFERENCES.md
 /SOURCE_MANIFEST.json
 /DELIVERY_STATE.json
+/brain/
+/operator/
+/reports/
+/research_inbox/
+/run_notes/
+/corporate_actions.json
+/results_calendar_sources.json
+audit.lock
+
+# Test and tool scratch trees, removed when they exit.
+.history_replay_work/
+.protocol_v2_parity_work/

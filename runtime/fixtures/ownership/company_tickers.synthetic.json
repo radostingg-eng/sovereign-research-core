@@ -1,0 +1,43 @@
+{
+ "_fixture_note": "Synthetic: every company, CIK and ticker here is invented.",
+ "0": {
+  "cik_str": 900005,
+  "ticker": "LITA",
+  "title": "Litware Holdings Inc."
+ },
+ "1": {
+  "cik_str": 900001,
+  "ticker": "NWT",
+  "title": "Northwind Tools Inc."
+ },
+ "2": {
+  "cik_str": 900002,
+  "ticker": "CTSO",
+  "title": "Contoso Pharma Corp"
+ },
+ "3": {
+  "cik_str": 900003,
+  "ticker": "FBRK",
+  "title": "Fabrikam Rail Co"
+ },
+ "4": {
+  "cik_str": 900005,
+  "ticker": "LITB",
+  "title": "Litware Holdings Inc."
+ },
+ "5": {
+  "cik_str": 900006,
+  "ticker": "TSPN",
+  "title": "Tailspin Air Inc"
+ },
+ "6": {
+  "cik_str": 900007,
+  "ticker": "DUPA",
+  "title": "Duplicate Name Inc"
+ },
+ "7": {
+  "cik_str": 900008,
+  "ticker": "DUPB",
+  "title": "Duplicate Name Corp"
+ }
+}

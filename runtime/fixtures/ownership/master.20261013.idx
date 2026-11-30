@@ -1,0 +1,15 @@
+Description:           Daily Index of EDGAR Dissemination Feed by Company Name
+Last Data Received:    October 13, 2026
+Comments:              webmaster@sec.gov
+Anonymous FTP:         ftp://ftp.sec.gov/edgar/
+ 
+ 
+ 
+ 
+CIK|Company Name|Form Type|Date Filed|File Name
+--------------------------------------------------------------------------------
+800002|Baker Blair|4|20261013|edgar/data/900001/0000900001-26-000202.txt
+900001|Northwind Tools Inc.|4|20261013|edgar/data/900001/0000900001-26-000202.txt
+900001|Northwind Tools Inc.|4/A|20261013|edgar/data/900001/0000900001-26-000198.txt
+900002|Contoso Pharma Corp|4|20261013|edgar/data/900002/0000900002-26-000201.txt
+900001|Northwind Tools Inc.|4|20261013|edgar/data/900001/0000900001-26-000050.txt

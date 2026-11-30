@@ -64,6 +64,20 @@ reviewing the private source first.
 - No state path derived from `__file__` or the working directory. State
   goes through `runtime.profile_paths`.
 
+## Where shared code comes from
+
+Most of `runtime/`, `prompts/`, `schemas/`, `host_tools/` and the contract
+docs is developed in the first operator's private repository and arrives
+here as `sync:` pull requests. Each is three-way merged onto `main`,
+scrubbed of private data and gated before it is pushed, and each carries a
+`Synced-From-Private:` trailer naming the commit it came from. Merge them
+with `--squash` and keep the trailer: the next sync uses it as its base.
+
+Core keeps its own versions of the profile machinery (`init_profile`,
+`profile_paths`, `profile_templates/`), its README, `conftest.py` and its
+Mac runner. A change made directly here to a synced file is fine; it is
+reported as drift and ported back, so the next sync does not undo it.
+
 ## Review
 
 Changes to `prompts/`, `runtime/prompt_invariants.py` and `schemas/` alter

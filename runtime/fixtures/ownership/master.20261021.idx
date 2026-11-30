@@ -1,0 +1,13 @@
+Description:           Daily Index of EDGAR Dissemination Feed by Company Name
+Last Data Received:    October 21, 2026
+Comments:              webmaster@sec.gov
+Anonymous FTP:         ftp://ftp.sec.gov/edgar/
+ 
+ 
+ 
+ 
+CIK|Company Name|Form Type|Date Filed|File Name
+--------------------------------------------------------------------------------
+900001|Northwind Tools Inc.|4|20261021|edgar/data/900001/0000900001-26-000203.txt
+900002|Contoso Pharma Corp|4|20261021|edgar/data/900002/0000900002-26-000202.txt
+900003|Fabrikam Rail Co|8-K|20261021|edgar/data/900003/0000900003-26-000077.txt

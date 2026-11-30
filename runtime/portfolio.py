@@ -215,8 +215,24 @@ def scenario_stress(positions:Iterable[dict[str,Any]],nav:float,scenarios:Iterab
     out=[]
     for scenario in scenarios:
         equity=float(scenario.get("equity_shock",0.0)); sector=scenario.get("sector_shocks",{}); country=scenario.get("country_shocks",{}); fx=scenario.get("fx_shocks",{}); pnl=0.0; modeled=0.0; unmodeled=0.0
+        unavailable_attested=[]
         for p in positions:
-            value=float(p.get("market_value",0.0)); asset=str(p.get("asset_class","STK")).upper()
+            asset=str(p.get("asset_class","STK")).upper()
+            if p.get("market_value") is not None:
+                value=float(p["market_value"])
+            elif p.get("weight_pct") is not None and math.isfinite(nav):
+                # An attested position (#416) carries a weight-of-NAV
+                # percentage instead of a dollar market_value. Reconstruct
+                # an approximate dollar exposure from it rather than the
+                # silent market_value default of 0.0 below, which understated
+                # every stress scenario for an attested portfolio to zero.
+                side=str(p.get("side","long")).lower()
+                sign=-1.0 if side in ("short","sell") else 1.0
+                value=sign*float(nav)*float(p["weight_pct"])/100.0
+            else:
+                unavailable_attested.append(
+                    str(p.get("symbol",p.get("underlying","unknown"))))
+                continue
             if asset=="OPT":
                 exposure=option_delta_exposure(p)
                 if exposure is None: unmodeled+=abs(value); continue
@@ -227,5 +243,5 @@ def scenario_stress(positions:Iterable[dict[str,Any]],nav:float,scenarios:Iterab
             if currency in fx: row_pnl+=value*float(fx[currency])
             pnl+=row_pnl
         assignment=float(scenario.get("assignment_notional",0.0)); assignment_shock=float(scenario.get("assignment_shock",equity)); assignment_pnl=-assignment*max(-assignment_shock,0.0); pnl+=assignment_pnl; modeled+=assignment
-        out.append({"name":scenario.get("name","unnamed"),"pnl":pnl,"nav_after":nav+pnl,"drawdown":pnl/nav if nav else 0.0,"assignment_pnl":assignment_pnl,"modeled_notional":modeled,"unmodeled_notional":unmodeled,"coverage_ratio":modeled/max(modeled+unmodeled,1e-12)})
+        out.append({"name":scenario.get("name","unnamed"),"pnl":pnl,"nav_after":nav+pnl,"drawdown":pnl/nav if nav else 0.0,"assignment_pnl":assignment_pnl,"modeled_notional":modeled,"unmodeled_notional":unmodeled,"coverage_ratio":modeled/max(modeled+unmodeled,1e-12),"unavailable_attested":sorted(set(unavailable_attested))})
     return out

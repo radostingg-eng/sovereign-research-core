@@ -107,7 +107,7 @@ print(json.dumps({
 """
 
 
-def test_semantic_v2_reaches_finalization_without_autonomy_credit(
+def test_on_time_scheduled_claim_without_run_id_earns_gate_a_credit(
     tmp_path: Path,
 ) -> None:
     env = {
@@ -130,8 +130,11 @@ def test_semantic_v2_reaches_finalization_without_autonomy_credit(
         "promoted": ["synthetic.json"],
         "receipt": "cycle-receipt:cycle-semantic",
         "finalization": "cycle-finalization:cycle-semantic",
-        "schedule_status": "scheduled_unverified_run_id",
-        "gate_a": 0,
+        # Operator decision 2026-09-26: ChatGPT exposes no platform run id,
+        # so an on-time, intervention-free scheduled claim counts (late
+        # commits stay autonomous_late).
+        "schedule_status": "autonomous_success",
+        "gate_a": 1,
         "gate_b": 1,
         "healthy": True,
     }

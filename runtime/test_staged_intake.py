@@ -17,7 +17,11 @@ from .opportunity_ledger import (
     identity_fingerprint,
     soft_identity_fingerprint,
 )
+from .admission_policy import classify_error
 from .refusal_audit import retry_lineage_errors
+from .option_tick import OFF_TICK_CODE
+from .roll_expiry import UNSTATED_CODE
+from .run_host_cycle import validate_input
 from .staged_intake import (
     StagingIntakeInfrastructureError,
     _correction_targets,
@@ -50,8 +54,12 @@ from .test_run_host_cycle import (
     open_goal_record,
     post_effective_full_cycle as _post_effective_full_cycle,
 )
+from .test_instruction_run_leniency import instruction_run
 from .test_tool_provenance import upgrade_tool_calls_to_v4
-from .test_semantic_candidate import semantic_candidate
+from .test_semantic_candidate import (
+    attested_semantic_candidate,
+    semantic_candidate,
+)
 
 
 FIXTURES_DIR = pathlib.Path(__file__).resolve().parent / "fixtures"
@@ -104,6 +112,12 @@ def sample_input(**over):
         host_input_schema_version=3,
         learning_stage_dispositions=_learning_dispositions(),
     )
+    data["decision"]["change_conditions"] = [{
+        "id": "reconsider",
+        "condition": "New evidence changes the research premise.",
+        "observation_rule": "Compare the next verified research result.",
+        "evidence": ["stage:research_director"],
+    }]
     data.update(over)
     return upgrade_tool_calls_to_v4(add_market_scout(data))
 
@@ -224,6 +238,12 @@ def post_effective_full_cycle(**over):
         host_input_schema_version=3,
         learning_stage_dispositions=_learning_dispositions(),
     )
+    data["decision"]["change_conditions"] = [{
+        "id": "reconsider",
+        "condition": "New evidence changes the research premise.",
+        "observation_rule": "Compare the next verified research result.",
+        "evidence": ["stage:research_director"],
+    }]
     data.update(over)
     return upgrade_tool_calls_to_v4(add_market_scout(data))
 
@@ -753,7 +773,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertTrue(patch_base["structural_template_only"])
 
     def test_retry_has_no_patch_base_without_known_good_source(self):
-        invalid = semantic_candidate()
+        invalid = attested_semantic_candidate()
         invalid["cycle_id"] = "cycle-invalid-no-safe-base"
         del invalid["evidence_calls"]
         self.write("cycle-invalid-no-safe-base.semantic.json", invalid)
@@ -901,7 +921,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), expected_bytes)
         self.assertEqual(
             marker_path(self.inputs, target.name).read_text().strip(),
-            content_sha256(target),
+            f"{target.name}@sha256:{content_sha256(target)}",
         )
         archived = list(
             path for path in (
@@ -918,10 +938,30 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
         self.assertEqual(metadata["canonical_filename"], target.name)
         self.assertEqual(metadata["builder_version"], 2)
+        self.assertEqual(
+            metadata["source_sha256"],
+            hashlib.sha256(source_bytes).hexdigest(),
+        )
+        canonical_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        self.assertEqual(metadata["canonical_sha256"], canonical_digest)
+        self.assertEqual(
+            marker_path(self.inputs, target.name).read_text().strip(),
+            f"{target.name}@sha256:{canonical_digest}",
+        )
 
     def test_semantic_candidate_never_overwrites_derived_target(self):
         target = self.inputs / "cycle-semantic.json"
-        target.write_text("canonical", encoding="utf-8")
+        existing_promoted = build_semantic_candidate(
+            semantic_candidate(),
+            filename="cycle-semantic.semantic.json",
+        )
+        target.write_bytes(existing_promoted.canonical_bytes)
+        marker = marker_path(self.inputs, target.name)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            f"{target.name}@sha256:{content_sha256(target)}\n",
+            encoding="utf-8",
+        )
         self.write(
             "cycle-semantic.semantic.json",
             semantic_candidate(),
@@ -938,7 +978,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             "staged_input_filename_collision:cycle-semantic.json",
             refusals[0]["reason"],
         )
-        self.assertEqual(target.read_text(), "canonical")
+        self.assertEqual(target.read_bytes(), existing_promoted.canonical_bytes)
 
     def test_canonical_v4_with_semantic_suffix_requires_semantic_v1(self):
         value = post_effective_full_cycle(
@@ -963,6 +1003,9 @@ class StagedHostIntakeTests(unittest.TestCase):
             "cycle-canonical-alias.semantic.json:"
             "semantic_input_schema_version_required",
         )
+        # Its snapshot net liquidation value is an account-summary field:
+        # the refused bytes stay out of the repository.
+        self.assertTrue(refusals[0]["erased"])
         expected_target = {
             "code": "semantic_input_schema_version_required",
             "json_pointer": "/semantic_input_schema_version",
@@ -995,21 +1038,24 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
         self.assertEqual(
             [row["code"] for row in feedback["refused"][0]["what_to_fix"]],
-            ["semantic_input_schema_version_required"],
+            ["semantic_input_schema_version_required",
+             "raw_account_shapes_withheld"],
         )
         fix = feedback["refused"][0]["what_to_fix"][0]["fix"]
         self.assertIn("schemas/host_semantic_v1.example.json", fix)
         self.assertIn("Do not emit cognitive_stages", fix)
 
-    def test_versionless_semantic_reports_downstream_errors_without_promoting(
+    def test_versionless_semantic_defaults_version_and_promotes_with_warning(
         self,
     ):
+        # Strict-core split (operator decision 2026-10-14; real refusal
+        # qzjdeliverable10, 2026-10-23): a .semantic.json source that only
+        # omitted the version can mean only the current version.
         semantic = semantic_candidate()
         semantic["cycle_id"] = "cycle-versionless-semantic"
         semantic.pop("semantic_input_schema_version")
         semantic["market_scout_report"]["budget"]["external_searches"] = 0
-        source = self.write("cycle-versionless.semantic.json", semantic)
-        original = source.read_bytes()
+        self.write("cycle-versionless.semantic.json", semantic)
 
         promoted, refusals = process_staging(
             self.staging,
@@ -1017,31 +1063,58 @@ class StagedHostIntakeTests(unittest.TestCase):
             records=[],
         )
 
-        self.assertEqual(promoted, [])
-        self.assertEqual(len(refusals), 1)
-        reason = refusals[0]["reason"]
-        self.assertIn("semantic_input_schema_version_required", reason)
-        self.assertIn("market_scout_budget_variance_invalid:required", reason)
-        self.assertFalse(
-            (self.inputs / "cycle-versionless.json").exists()
-        )
-        archive = self.staging / "rejected" / refusals[0]["archive"]
-        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(refusals, [])
+        self.assertEqual(promoted, ["cycle-versionless.json"])
         feedback = json.loads(
             (self.staging / "FEEDBACK.json").read_text()
         )
+        warned = feedback["staging_intake"]["promoted_with_warnings"]
+        self.assertEqual(len(warned), 1)
         self.assertIn(
+            "semantic_best_effort_dropped:"
+            "semantic_input_schema_version_required|"
             "/semantic_input_schema_version",
-            feedback["retry_contract"]["must_change_paths"],
+            warned[0]["quality_warnings"],
+        )
+        canonical = json.loads(
+            (self.inputs / "cycle-versionless.json").read_text()
         )
         self.assertIn(
-            "/market_scout_report",
-            feedback["retry_contract"]["must_change_paths"],
+            "semantic_best_effort_dropped:"
+            "semantic_input_schema_version_required|"
+            "/semantic_input_schema_version",
+            canonical["staging_admission"]["quality_warnings"],
         )
 
-    def test_conflicting_research_call_refuses_without_dropping_observations(
+    def test_present_but_wrong_semantic_version_still_refuses(self):
+        for index, version in enumerate((None, 2, "1")):
+            with self.subTest(version=version):
+                semantic = semantic_candidate()
+                semantic["cycle_id"] = f"cycle-bad-version-{index}"
+                semantic["semantic_input_schema_version"] = version
+                self.write(f"cycle-bad-version-{index}.semantic.json", semantic)
+
+                promoted, refusals = process_staging(
+                    self.staging,
+                    self.inputs,
+                    records=[],
+                )
+
+                self.assertEqual(promoted, [])
+                self.assertEqual(len(refusals), 1)
+                self.assertRegex(
+                    refusals[0]["reason"],
+                    "semantic_input_schema_version_required"
+                    "|semantic_schema_version",
+                )
+
+    def test_conflicting_non_account_evidence_row_is_dropped_with_warning(
         self,
     ):
+        # Best-effort since 2026-10-14: an evidence row with an invented
+        # producer that reuses a research call id is not account evidence,
+        # so it is dropped (and named) instead of refusing the cycle. The
+        # research call it conflicted with is kept unchanged.
         semantic = semantic_candidate()
         research_call = semantic["research"][0]["tool_calls"][0]
         semantic["evidence_calls"].append({
@@ -1052,8 +1125,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             "result": {"observations": [{"status": "DELAYED"}]},
             "observed_at": research_call["observed_at"],
         })
-        source = self.write("cycle-conflicting-call.semantic.json", semantic)
-        original = source.read_bytes()
+        self.write("cycle-conflicting-call.semantic.json", semantic)
 
         promoted, refusals = process_staging(
             self.staging,
@@ -1061,27 +1133,29 @@ class StagedHostIntakeTests(unittest.TestCase):
             records=[],
         )
 
-        self.assertEqual(promoted, [])
-        reason = refusals[0]["reason"]
-        self.assertIn("semantic_tool_call_id_conflict", reason)
-        self.assertIn("semantic_evidence_target_missing", reason)
-        self.assertIn("semantic_tool_call_missing", reason)
+        self.assertEqual(refusals, [])
+        self.assertEqual(promoted, ["cycle-conflicting-call.json"])
+        canonical = json.loads(
+            (self.inputs / "cycle-conflicting-call.json").read_text()
+        )
+        self.assertNotIn(
+            "option_research",
+            [row["producer"] for row in canonical["evidence_calls"]],
+        )
         self.assertEqual(
-            (
-                self.staging / "rejected" / refusals[0]["archive"]
-            ).read_bytes(),
-            original,
+            canonical["research"][0]["tool_calls"][0]["tool_call_id"],
+            research_call["tool_call_id"],
         )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text()
-        )
-        self.assertIn(
-            "/evidence_calls/6/tool_call_id",
-            feedback["retry_contract"]["must_change_paths"],
-        )
-        self.assertIn(
-            "Preserve all genuine observations",
-            str(feedback["refused"][0]["what_to_fix"]),
+        warnings = canonical["staging_admission"]["quality_warnings"]
+        self.assertTrue(any(
+            warning.startswith("semantic_best_effort_dropped:")
+            and "|/evidence_calls/6" in warning
+            for warning in warnings
+        ), warnings)
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        self.assertEqual(
+            feedback["staging_intake"]["promoted_with_warnings"][0]["input"],
+            "cycle-conflicting-call.json",
         )
 
     def test_corrected_semantic_v1_retry_promotes(self):
@@ -1133,7 +1207,9 @@ class StagedHostIntakeTests(unittest.TestCase):
 
     def test_semantic_builder_error_points_to_semantic_source(self):
         semantic = semantic_candidate()
-        del semantic["stage_outputs"]["adversarial"]["observations"]
+        # A missing stage status has no safe default (observations etc. are
+        # defaulted best-effort since 2026-10-14), so it still refuses.
+        del semantic["stage_outputs"]["adversarial"]["status"]
         self.write("cycle-semantic.semantic.json", semantic)
 
         promoted, refusals = process_staging(
@@ -1145,10 +1221,18 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertEqual(promoted, [])
         self.assertEqual(
             refusals[0]["correction_targets"][0]["json_pointer"],
-            "/stage_outputs/adversarial/observations",
+            "/stage_outputs/adversarial/status",
         )
 
-    def test_canonical_error_maps_back_to_semantic_agenda(self):
+    def test_quality_agenda_error_warns_and_promotes_with_pointer(self):
+        # research_agenda_invalid is QUALITY (warn-and-continue, operator
+        # decision 2026-10-13): a missing candidate field no longer refuses
+        # the whole candidate, it is reported as a warning and the candidate
+        # still promotes. Canonical-to-semantic pointer translation for
+        # REFUSING codes is covered elsewhere (e.g.
+        # test_adversarial_dispute_error_maps_back_to_semantic_pointer-style
+        # tests); this test only needs to confirm the warning survives with
+        # its canonical pointer intact.
         semantic = semantic_candidate()
         del semantic["research_agenda"]["candidates"][0]["trigger"]
         self.write("cycle-semantic.semantic.json", semantic)
@@ -1159,14 +1243,16 @@ class StagedHostIntakeTests(unittest.TestCase):
             records=[],
         )
 
-        self.assertEqual(promoted, [])
-        pointers = {
-            target["json_pointer"]
-            for target in refusals[0]["correction_targets"]
-        }
+        self.assertIn("cycle-semantic.json", promoted)
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text()
+        )
+        warned = feedback["staging_intake"]["promoted_with_warnings"]
+        self.assertEqual(len(warned), 1)
+        self.assertEqual(warned[0]["input"], "cycle-semantic.json")
         self.assertIn(
-            "/research_agenda/candidates/0/trigger",
-            pointers,
+            "research_agenda_invalid:candidate:0:trigger",
+            warned[0]["quality_warnings"],
         )
 
     def test_semantic_dense_line_is_reformatted_after_parse(self):
@@ -1477,6 +1563,32 @@ class StagedHostIntakeTests(unittest.TestCase):
             [],
         )
 
+    def test_mixed_canonical_refusal_is_not_offered_as_repair_source(self):
+        semantic = attested_semantic_candidate()
+        semantic.pop("stage_outputs", None)
+        semantic["cognitive_stages"] = []
+        semantic["execution_receipt"] = {}
+        semantic["generated_at"] = "2026-09-26T07:59:59Z"
+        (self.staging / "cycle-v2r114.semantic.json").write_text(
+            json.dumps(semantic), encoding="utf-8",
+        )
+
+        promoted, refusals = process_staging(
+            self.staging, self.inputs, records=[],
+        )
+
+        self.assertEqual(promoted, [])
+        self.assertEqual(len(refusals), 1)
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        contract = feedback["retry_contract"]
+        self.assertNotIn("refused_source", contract)
+        self.assertEqual(
+            contract["refused_shape"]["canonical_only_keys"],
+            ["cognitive_stages", "execution_receipt", "generated_at"],
+        )
+        self.assertIn("not repair material", contract["instruction"])
+        self.assertNotIn("copy refused_source.path", contract["instruction"])
+
     def test_v78_duplicate_dispositions_repair_copies_immutable_archive(self):
         from .host_feedback import _retry_refused_source
         from .host_input_validator import (
@@ -1484,7 +1596,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             decode_json,
         )
 
-        semantic = semantic_candidate()
+        semantic = attested_semantic_candidate()
         semantic["worker_research_dispositions"] = []
         compact = json.dumps(semantic, separators=(",", ":"))
         source = self.staging / "cycle-v78.semantic.json"
@@ -1572,15 +1684,89 @@ class StagedHostIntakeTests(unittest.TestCase):
             refusals[0]["reason"],
         )
 
+    def test_refused_slot_reflects_schedule_context_and_scopes_repair(self):
+        semantic = semantic_candidate()
+        semantic["cycle_id"] = "cycle-v120-slot"
+        semantic["schedule_context"] = {
+            "schema_version": 1,
+            "task_id": "Sovereign Research IBKR hourly v2",
+            "platform_run_id": semantic["cycle_id"],
+            "expected_slot": "2026-09-26T16:57:00+00:00",
+            "started_at": "2026-09-26T16:57:00+00:00",
+            "source_observed_at": "2026-09-26T16:57:00+00:00",
+            "trigger": "scheduled",
+            "intervention": "none",
+        }
+        semantic["worker_research_dispositions"] = []
+        compact = json.dumps(semantic, separators=(",", ":"))
+        source = self.staging / "cycle-v120-slot.semantic.json"
+        source.write_text(
+            compact[:-1] + ',"worker_research_dispositions":[]}',
+            encoding="utf-8",
+        )
+
+        promoted, refusals = process_staging(
+            self.staging, self.inputs, records=[],
+        )
+
+        self.assertEqual(promoted, [])
+        self.assertEqual(len(refusals), 1)
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        contract = feedback["retry_contract"]
+        self.assertEqual(
+            contract["refused_slot"], "2026-09-26T16:57:00+00:00",
+        )
+        self.assertIn("Same-slot only", contract["instruction"])
+        self.assertIn(
+            "retry_contract.refused_slot (2026-09-26T16:57:00+00:00)",
+            contract["instruction"],
+        )
+        self.assertIn(
+            "In any later slot, do not repair it; stage a fresh candidate "
+            "for your own slot from next_candidate_template",
+            contract["instruction"],
+        )
+
+    def test_refused_slot_falls_back_to_unknown_default_without_context(self):
+        semantic = semantic_candidate()
+        semantic["worker_research_dispositions"] = []
+        compact = json.dumps(semantic, separators=(",", ":"))
+        source = self.staging / "cycle-no-slot.semantic.json"
+        source.write_text(
+            compact[:-1] + ',"worker_research_dispositions":[]}',
+            encoding="utf-8",
+        )
+
+        promoted, refusals = process_staging(
+            self.staging, self.inputs, records=[],
+        )
+
+        self.assertEqual(promoted, [])
+        self.assertEqual(len(refusals), 1)
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        contract = feedback["retry_contract"]
+        self.assertIsNone(contract["refused_slot"])
+        self.assertIn(
+            "retry_contract.refused_slot could not be determined",
+            contract["instruction"],
+        )
+        self.assertIn(
+            "stage a fresh candidate for your own slot from "
+            "next_candidate_template",
+            contract["instruction"],
+        )
+
     def test_parseable_v79_semantic_refusal_reuses_current_cycle_copy(self):
         from .host_input_validator import decode_json
 
-        semantic = semantic_candidate()
+        semantic = attested_semantic_candidate()
         semantic["cycle_id"] = "cycle-v79-current"
         semantic["worker_research_dispositions"] = []
-        semantic["market_scout_report"]["tool_calls"][0][
-            "capture_origin"
-        ] = "connector_response"
+        # Account evidence stays strict; the same origin defect on a scout
+        # call is best-effort (dropped) since 2026-10-14.
+        account_call = semantic["evidence_calls"][0]["call"]
+        original_origin = account_call.get("capture_origin")
+        account_call["capture_origin"] = "not_a_capture_origin"
         source = self.staging / "cycle-v79.semantic.json"
         source.write_text(json.dumps(semantic, indent=2) + "\n", encoding="utf-8")
 
@@ -1607,9 +1793,12 @@ class StagedHostIntakeTests(unittest.TestCase):
         corrected = decode_json(original.decode("utf-8"))
         corrected["cycle_id"] = "cycle-v79-corrected"
         corrected["corrects_candidate_id"] = refusals[0]["candidate_id"]
-        corrected["market_scout_report"]["tool_calls"][0][
-            "capture_origin"
-        ] = "host_summary"
+        if original_origin is None:
+            corrected["evidence_calls"][0]["call"].pop("capture_origin")
+        else:
+            corrected["evidence_calls"][0]["call"][
+                "capture_origin"
+            ] = original_origin
         self.write("cycle-v79-corrected.semantic.json", corrected)
 
         promoted, refusals = process_staging(
@@ -1645,7 +1834,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
 
     def test_duplicate_key_predecode_surfaces_latent_semantic_targets(self):
-        semantic = semantic_candidate()
+        semantic = attested_semantic_candidate()
         existing_call = dict(semantic["evidence_calls"][0]["call"])
         existing_call.pop("tool", None)
         semantic["evidence_calls"].append({
@@ -1736,7 +1925,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertNotIn("semantic_tool_call_missing", codes)
 
     def test_malformed_semantic_recovers_top_level_schedule_context(self):
-        semantic = semantic_candidate()
+        semantic = attested_semantic_candidate()
         semantic["cycle_id"] = "cycle-20260923T005700Z-context"
         semantic["schedule_context"] = {
             "schema_version": 1,
@@ -1782,7 +1971,10 @@ class StagedHostIntakeTests(unittest.TestCase):
 
     def test_semantic_retry_lineage_survives_new_name_and_cycle_id(self):
         first = semantic_candidate()
-        del first["research_agenda"]["candidates"][0]["trigger"]
+        # An invalid decision status is strict core; research shape
+        # (e.g. a missing finding) is best-effort since 2026-10-14 and no
+        # longer refuses, so it can't exercise retry lineage anymore.
+        first["decision"]["status"] = "maybe"
         self.write("first.semantic.json", first)
         _, refusals = process_staging(
             self.staging,
@@ -1952,6 +2144,29 @@ class StagedHostIntakeTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
+    def assert_best_effort_promotes(self, name, value, code, *, records):
+        """``code`` is still detected but only warned (strict-core
+        decision 2026-10-14): the candidate promotes byte-for-byte."""
+        self.write(name, value)
+        promoted, refusals = process_staging(
+            self.staging, self.inputs, records=records,
+        )
+        self.assertEqual(refusals, [])
+        self.assertEqual(promoted, [name])
+        errors = validate_input(
+            value,
+            name,
+            records=records,
+            input_dir=self.inputs,
+            require_full_schema=True,
+        )
+        detected = [error for error in errors if error.startswith(code)]
+        self.assertTrue(detected, errors)
+        self.assertEqual(
+            {classify_error(error, value) for error in detected},
+            {"quality"},
+        )
+
     def write_schedule_contract(self):
         runs = self.root / "runs"
         runs.mkdir()
@@ -1993,7 +2208,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(
             marker_path(self.inputs, target.name).read_text().strip(),
-            content_sha256(target),
+            f"{target.name}@sha256:{content_sha256(target)}",
         )
         self.assertEqual(verify_canonical_inputs(self.inputs), [])
 
@@ -2038,34 +2253,20 @@ class StagedHostIntakeTests(unittest.TestCase):
             valid_bytes,
         )
 
-    def test_missing_research_agenda_has_an_actionable_retry_target(self):
+    def test_missing_research_agenda_is_warned_not_refused(self):
         value = sample_input(cycle_id="cycle-missing-agenda")
         director = next(
             row for row in value["cognitive_stages"]
             if row["stage_id"] == "research_director")
         del director["output"]["research_agenda"]
-        self.write("cycle-missing-agenda.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-missing-agenda.json",
+            value,
             "research_agenda_invalid:missing",
-            refusals[0]["reason"],
+            records=[],
         )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/cognitive_stages/2/output/research_agenda"],
-        )
-        fix = next(
-            item
-            for item in feedback["refused"][0]["what_to_fix"]
-            if item["code"] == "research_agenda_invalid"
-        )
-        self.assertIn("rejected alternative", fix["fix"])
 
     def test_future_as_of_points_to_the_timestamp(self):
         value = sample_input(cycle_id="cycle-future-time")
@@ -2086,118 +2287,75 @@ class StagedHostIntakeTests(unittest.TestCase):
             feedback["retry_contract"]["must_change_paths"],
         )
 
-    def test_missing_research_allocation_points_to_the_plan(self):
+    def test_missing_research_allocation_is_warned_not_refused(self):
         value = sample_input(cycle_id="cycle-missing-allocation")
         director = next(
             row for row in value["cognitive_stages"]
             if row["stage_id"] == "research_director"
         )
         del director["output"]["research_agenda"]["allocation_plan"]
-        self.write("cycle-missing-allocation.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-missing-allocation.json",
+            value,
             "research_allocation_required",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertIn(
-            "/cognitive_stages/2/output/"
-            "research_agenda/allocation_plan",
-            feedback["retry_contract"]["must_change_paths"],
+            records=[],
         )
 
-    def test_invalid_forecast_points_to_the_registration(self):
+    def test_invalid_forecast_is_warned_not_refused(self):
         value = forecast_input(
             forecast(),
             cycle_id="cycle-invalid-forecast",
         )
         del value["forecast_registrations"][0]["metric"]["source"]["field"]
-        self.write("cycle-invalid-forecast.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-forecast.json",
+            value,
             "forecast_source_invalid:0:metric:source:fields",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertIn(
-            "/forecast_registrations/0",
-            feedback["retry_contract"]["must_change_paths"],
+            records=[],
         )
 
-    def test_corrected_forecast_retry_can_promote(self):
+    def test_uncorrected_forecast_promotes_without_retry(self):
         first = forecast_input(
             forecast(),
             cycle_id="cycle-forecast-retry",
         )
         del first["forecast_registrations"][0]["metric"]["source"]["field"]
-        self.write("cycle-forecast-retry.json", first)
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-        self.assertEqual(promoted, [])
-        self.assertTrue(refusals)
-
-        corrected = forecast_input(
-            forecast(),
-            cycle_id="cycle-forecast-retry",
+        # Best-effort since the 2026-10-14 strict-core decision: the
+        # uncorrected candidate is warned, not refused, so no retry is
+        # needed to promote it.
+        self.assert_best_effort_promotes(
+            "cycle-forecast-retry.json",
+            first,
+            "forecast_source_invalid:0:metric:source:fields",
+            records=[],
         )
-        self.write("cycle-forecast-retry-fixed.json", corrected)
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-        self.assertEqual(promoted, ["cycle-forecast-retry-fixed.json"])
-        self.assertEqual(refusals, [])
 
-    def test_invalid_forecast_outcome_points_to_the_row(self):
+    def test_invalid_forecast_outcome_is_warned_not_refused(self):
         value = outcome_input(stable_ref="ibkr://price/OTHER")
-        self.write("cycle-invalid-outcome.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
-            records=[forecast_record()],
-        )
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-outcome.json",
+            value,
             "forecast_outcome_tool_call_invalid:0:stable_ref",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertIn(
-            "/forecast_outcomes/0",
-            feedback["retry_contract"]["must_change_paths"],
+            records=[forecast_record()],
         )
 
-    def test_corrected_forecast_outcome_retry_can_promote(self):
+    def test_uncorrected_forecast_outcome_promotes_without_retry(self):
         first = outcome_input(stable_ref="ibkr://price/OTHER")
-        self.write("cycle-outcome-retry.json", first)
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
+        # Best-effort since the 2026-10-14 strict-core decision: the
+        # uncorrected candidate is warned, not refused, so no retry is
+        # needed to promote it.
+        self.assert_best_effort_promotes(
+            "cycle-outcome-retry.json",
+            first,
+            "forecast_outcome_tool_call_invalid:0:stable_ref",
             records=[forecast_record()],
         )
-        self.assertEqual(promoted, [])
-        self.assertTrue(refusals)
-
-        corrected = outcome_input()
-        self.write("cycle-outcome-retry-fixed.json", corrected)
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
-            records=[forecast_record()],
-        )
-        self.assertEqual(promoted, ["cycle-outcome-retry-fixed.json"])
-        self.assertEqual(refusals, [])
 
     def test_invalid_instruction_reconciliation_points_to_row(self):
         value = reconciliation_input()
@@ -2251,7 +2409,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
         self.assertEqual(refusals, [])
 
-    def test_corrected_research_allocation_retry_can_promote(self):
+    def test_uncorrected_research_allocation_promotes_without_retry(self):
         first = sample_input(cycle_id="cycle-allocation-retry")
         director = next(
             row for row in first["cognitive_stages"]
@@ -2260,18 +2418,15 @@ class StagedHostIntakeTests(unittest.TestCase):
         director["output"]["research_agenda"]["allocation_plan"][
             "rationale"
         ] = ""
-        self.write("cycle-allocation-retry.json", first)
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-        self.assertEqual(promoted, [])
-        self.assertTrue(refusals)
-
-        corrected = sample_input(cycle_id="cycle-allocation-retry")
-        self.write("cycle-allocation-retry-fixed.json", corrected)
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-        self.assertEqual(promoted, ["cycle-allocation-retry-fixed.json"])
-        self.assertEqual(refusals, [])
+        # Best-effort since the 2026-10-14 strict-core decision: the
+        # uncorrected candidate is warned, not refused, so no retry is
+        # needed to promote it.
+        self.assert_best_effort_promotes(
+            "cycle-allocation-retry.json",
+            first,
+            "research_allocation_plan_invalid",
+            records=[],
+        )
 
     def test_corrected_candidate_retry_can_use_durable_follow_up_ref(self):
         first = sample_input(cycle_id="cycle-allocation-candidate-retry")
@@ -2282,14 +2437,17 @@ class StagedHostIntakeTests(unittest.TestCase):
         del director["output"]["research_agenda"]["candidates"][0][
             "allocation_factors"
         ]
-        self.write("cycle-allocation-candidate-retry.json", first)
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-        self.assertEqual(promoted, [])
-        self.assertTrue(refusals)
+        # Best-effort since the 2026-10-14 strict-core decision: the
+        # defective allocation candidate is warned, not refused.
+        self.assert_best_effort_promotes(
+            "cycle-allocation-candidate-retry.json",
+            first,
+            "research_allocation_candidate_invalid",
+            records=[],
+        )
 
         corrected = sample_input(
-            cycle_id="cycle-allocation-candidate-retry",
+            cycle_id="cycle-allocation-candidate-retry-durable",
         )
         director = next(
             row for row in corrected["cognitive_stages"]
@@ -2353,7 +2511,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             f"retry states without handlers: {sorted(emitted - handled)}",
         )
 
-    def test_missing_market_scout_has_an_actionable_retry_target(self):
+    def test_missing_market_scout_stage_is_structural_refusal(self):
         value = sample_input(cycle_id="cycle-missing-market-scout")
         value["cognitive_stages"] = [
             row for row in value["cognitive_stages"]
@@ -2369,36 +2527,28 @@ class StagedHostIntakeTests(unittest.TestCase):
         promoted, refusals = process_staging(
             self.staging, self.inputs, records=[])
 
-        self.assertEqual(promoted, [])
-        self.assertIn("market_scout_required", refusals[0]["reason"])
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/cognitive_stages"],
-        )
-
-    def test_missing_tool_provenance_points_to_the_call_envelope(self):
-        value = post_effective_full_cycle(cycle_id="cycle-no-provenance")
-        del value["research"][0]["tool_calls"][0]["provenance"]
-        self.write("cycle-no-provenance.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
+        # market_scout_required is best-effort now, but a canonical input
+        # whose stage graph lacks a core stage is structurally unexecutable
+        # (strict core: the builder always emits every core stage).
         self.assertEqual(promoted, [])
         self.assertIn(
-            "tool_provenance_invalid:0:0:provenance_missing",
-            refusals[0]["reason"],
+            "full_cycle_stage_missing:market_scout", refusals[0]["reason"],
         )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/research/0/tool_calls/0/provenance"],
+        self.assertNotIn("market_scout_required", refusals[0]["reason"])
+
+    def test_missing_research_tool_provenance_is_warned_not_refused(self):
+        value = post_effective_full_cycle(cycle_id="cycle-no-provenance")
+        del value["research"][0]["tool_calls"][0]["provenance"]
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-no-provenance.json",
+            value,
+            "tool_provenance_invalid:0:0:provenance_missing",
+            records=[],
         )
 
-    def test_invalid_opportunity_points_to_the_event(self):
+    def test_invalid_opportunity_is_warned_not_refused(self):
         value = post_effective_full_cycle(
             cycle_id="cycle-invalid-opportunity",
             opportunity_updates=[{
@@ -2417,28 +2567,16 @@ class StagedHostIntakeTests(unittest.TestCase):
                 "evidence": ["stage:research_director"],
             }],
         )
-        self.write("cycle-invalid-opportunity.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-opportunity.json",
+            value,
             "opportunity_update_identity_invalid:0:missing_fields:thesis_key",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/opportunity_updates/0"],
-        )
-        self.assertEqual(
-            feedback["retry_contract"]["targets"][0]["required_state"],
-            "valid_opportunity_update",
+            records=[],
         )
 
-    def test_agenda_opportunity_error_points_to_candidate_path(self):
+    def test_agenda_opportunity_error_is_warned_not_refused(self):
         value = post_effective_full_cycle(
             cycle_id="cycle-agenda-revisit-missing",
             opportunity_updates=[],
@@ -2454,7 +2592,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             "opportunity_id": None,
             "distinct_from_opportunity_ids": [],
             "distinctness_reason": None,
-            "instrument": "ADBE",
+            "instrument": "QQQQ",
             "strategy_family": "quality_at_discount",
             "trigger": "Fresh evidence rejected after comparison.",
             "selected": False,
@@ -2475,108 +2613,59 @@ class StagedHostIntakeTests(unittest.TestCase):
         scout["output"]["market_scout_report"]["candidates"][0][
             "identity"
         ] = opportunity_record()["payload"]["identity"]
-        self.write("cycle-agenda-revisit-missing.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-agenda-revisit-missing.json",
+            value,
+            "opportunity_agenda_revisit_required:1:vrt-special-situation",
             records=[opportunity_record()],
         )
 
-        self.assertEqual(promoted, [])
-        self.assertIn(
-            "opportunity_agenda_revisit_required:"
-            "1:vrt-special-situation",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertIn(
-            "/cognitive_stages/2/output/research_agenda/candidates/1",
-            feedback["retry_contract"]["must_change_paths"],
-        )
-
-    def test_invalid_goal_creation_points_to_the_bad_field(self):
+    def test_invalid_goal_creation_is_warned_not_refused(self):
         value = sample_input(
             cycle_id="cycle-invalid-goal",
             goal_observations=[goal_creation(baseline="unknown")],
         )
-        self.write("cycle-invalid-goal.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-goal.json",
+            value,
             "goal_creation_invalid:0:baseline_not_numeric",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/goal_observations/0/goal/baseline"],
+            records=[],
         )
 
-    def test_missing_goal_mode_points_to_supported_mode_field(self):
+    def test_missing_goal_mode_is_warned_not_refused(self):
         value = sample_input(
             cycle_id="cycle-missing-goal-mode",
             goal_observations=[{"goal_id": "goal-one"}],
         )
-        self.write("cycle-missing-goal-mode.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging, self.inputs, records=[])
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-missing-goal-mode.json",
+            value,
             "goal_mode_invalid:0:missing",
-            refusals[0]["reason"],
+            records=[],
         )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/goal_observations/0/mode"],
-        )
-        target = feedback["retry_contract"]["targets"][0]
-        self.assertEqual(target["required_state"], "supported_goal_mode")
 
-    def test_invalid_goal_progress_points_to_terminal_claim(self):
+    def test_invalid_goal_progress_is_warned_not_refused(self):
         value = sample_input(
             cycle_id="cycle-invalid-progress",
             as_of="2026-09-16T15:00:00Z",
             goal_observations=[goal_progress(status="met")],
         )
-        self.write("cycle-invalid-progress.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-progress.json",
+            value,
+            "goal_progress_invalid:0:unexpected_field_status",
             records=[open_goal_record()],
         )
 
-        self.assertEqual(promoted, [])
-        self.assertIn(
-            "goal_progress_invalid:0:unexpected_field_status",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/goal_observations/0/status"],
-        )
-        self.assertIn(
-            "Do not send a goal snapshot",
-            next(
-                row["fix"]
-                for row in feedback["refused"][0]["what_to_fix"]
-                if row["code"] == "goal_progress_invalid"
-            ),
-        )
-
-    def test_invalid_goal_close_points_to_host_authored_status(self):
+    def test_invalid_goal_close_is_warned_not_refused(self):
         value = sample_input(
             cycle_id="cycle-invalid-close",
             as_of="2026-09-17T15:00:00Z",
@@ -2608,24 +2697,13 @@ class StagedHostIntakeTests(unittest.TestCase):
             market["status"] = "open"
             market["is_open"] = True
             market["next_close"] = next_close
-        self.write("cycle-invalid-close.json", value)
-
-        promoted, refusals = process_staging(
-            self.staging,
-            self.inputs,
-            records=[open_goal_record()],
-        )
-
-        self.assertEqual(promoted, [])
-        self.assertIn(
+        # Best-effort since the 2026-10-14 strict-core decision: warned
+        # at admission (and quarantined at execution), not refused.
+        self.assert_best_effort_promotes(
+            "cycle-invalid-close.json",
+            value,
             "goal_close_invalid:0:unexpected_field_status",
-            refusals[0]["reason"],
-        )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text())
-        self.assertEqual(
-            feedback["retry_contract"]["must_change_paths"],
-            ["/goal_observations/0/status"],
+            records=[open_goal_record()],
         )
 
     def test_same_rejected_bytes_count_once(self):
@@ -2667,14 +2745,11 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
 
     def test_no_candidate_refresh_updates_only_derived_feedback(self):
-        self.write("cycle-structured.json", sample_input(
-            cycle_id="cycle-structured",
-            lessons=[{
-                "lesson_id": "lesson-1",
-                "lesson": "A falsifiable lesson.",
-                "evidence": ["source-1"],
-            }],
-        ))
+        structured = sample_input(cycle_id="cycle-structured")
+        # A strict-core defect (lessons are best-effort since 2026-10-14).
+        structured["as_of"] = "2999-09-18T18:45:00Z"
+        structured["snapshot"]["as_of"] = "2999-09-18T18:45:00Z"
+        self.write("cycle-structured.json", structured)
         process_staging(self.staging, self.inputs, records=[])
         path = self.staging / "FEEDBACK.json"
         stale = json.loads(path.read_text(encoding="utf-8"))
@@ -3026,36 +3101,37 @@ class StagedHostIntakeTests(unittest.TestCase):
         candidate.write_text(json.dumps(second, indent=2), encoding="utf-8")
         _, refusals = process_staging(self.staging, self.inputs, records=[])
         reason = refusals[0]["reason"]
-        director_index = next(
-            index
-            for index, stage in enumerate(second["cognitive_stages"])
-            if stage["stage_id"] == "research_director"
-        )
-        repeated_targets = {
-            "/lessons/0/falsified_if",
-            "/memory_distillation/memory_objects/0/claim_ids",
-            "/tool_manifest_report/connectors",
-            (
-                f"/cognitive_stages/{director_index}/output/"
-                "research_agenda"
-            ),
-        }
+        # Only strict-core targets bind a retry since 2026-10-14: the
+        # lesson, memory and research-agenda defects in this fixture are
+        # best-effort (warned at execution), so they never became targets.
+        repeated_targets = {"/tool_manifest_report/connectors"}
         for pointer in repeated_targets:
             self.assertIn(
                 f"retry_target_unsatisfied:{pointer}|",
                 reason,
             )
+        for best_effort in (
+            "/lessons/0/falsified_if",
+            "/memory_distillation/memory_objects/0/claim_ids",
+            "research_agenda|",
+        ):
+            self.assertNotIn(best_effort, reason)
 
         feedback = json.loads(
             (self.staging / "FEEDBACK.json").read_text())
         recurrence = feedback["refusal_recurrence"]
+        self.assertEqual(
+            recurrence["counts_by_code"][
+                "tool_manifest_connectors_must_be_nonempty_list"
+            ],
+            2,
+        )
         for code in (
             "lesson_missing_falsified_if",
             "memory_object_invalid",
             "research_agenda_invalid",
-            "tool_manifest_connectors_must_be_nonempty_list",
         ):
-            self.assertEqual(recurrence["counts_by_code"][code], 2)
+            self.assertNotIn(code, recurrence["counts_by_code"])
         self.assertEqual(
             set(feedback["retry_contract"]["must_change_paths"]),
             repeated_targets | {
@@ -3066,14 +3142,6 @@ class StagedHostIntakeTests(unittest.TestCase):
             row["code"]: row
             for row in feedback["refused"][0]["what_to_fix"]
         }
-        self.assertEqual(
-            fixes["lesson_missing_falsified_if"]["json_pointer"],
-            "/lessons/0/falsified_if",
-        )
-        self.assertEqual(
-            fixes["memory_object_invalid"]["json_pointer"],
-            "/memory_distillation/memory_objects/0/claim_ids",
-        )
         self.assertEqual(
             fixes["tool_manifest_connectors_must_be_nonempty_list"][
                 "json_pointer"
@@ -3232,9 +3300,11 @@ class StagedHostIntakeTests(unittest.TestCase):
     def test_pending_canonical_evidence_survives_reprobe_until_builder_recovers(
         self,
     ):
+        # Row 1 (saved_instructions) stays INTEGRITY; market-session rows
+        # now warn under warn-and-continue.
         parent = semantic_candidate()
         parent["cycle_id"] = "cycle-evidence-parent"
-        call = parent["evidence_calls"][4]["call"]
+        call = parent["evidence_calls"][1]["call"]
         call["result"] = ""
         call["capture_origin"] = "host_summary"
         self.write("cycle-evidence-parent.semantic.json", parent)
@@ -3242,7 +3312,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             self.staging, self.inputs, records=[],
         )
         self.assertIn(
-            "evidence_call_invalid:4:", parent_refusals[0]["reason"],
+            "evidence_call_invalid:1:", parent_refusals[0]["reason"],
         )
 
         child = semantic_candidate()
@@ -3262,13 +3332,13 @@ class StagedHostIntakeTests(unittest.TestCase):
             "semantic_stage_output_missing", child_refusals[0]["reason"],
         )
         self.assertNotIn(
-            "retry_target_unsatisfied:/evidence_calls/4",
+            "retry_target_unsatisfied:/evidence_calls/1",
             child_refusals[0]["reason"],
         )
         feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
         pending = [
             target for target in feedback["retry_contract"]["targets"]
-            if target["code"].startswith("evidence_call_invalid:4:")
+            if target["code"].startswith("evidence_call_invalid:1:")
         ]
         self.assertTrue(pending)
         self.assertTrue(all(
@@ -3281,7 +3351,7 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
         refreshed = json.loads((self.staging / "FEEDBACK.json").read_text())
         self.assertTrue(any(
-            target["code"].startswith("evidence_call_invalid:4:")
+            target["code"].startswith("evidence_call_invalid:1:")
             and target.get("verification_status") == "pending_builder"
             for target in refreshed["retry_contract"]["targets"]
         ))
@@ -3364,12 +3434,10 @@ class StagedHostIntakeTests(unittest.TestCase):
         )
 
         reason = refusals[0]["reason"]
-        pointer = "/research_agenda/candidates/0/candidate_id"
-        self.assertIn(
-            "semantic_candidate_invalid:"
-            "semantic_selected_specialist_mismatch",
-            reason,
-        )
+        # The renamed selected candidate is best-effort (deselected), but
+        # the parent's still-unsatisfied target keeps binding the retry:
+        # retry lineage is strict core.
+        pointer = "/stage_outputs/scout-macro-specialist"
         self.assertIn(
             f"retry_target_unsatisfied:{pointer}|"
             "semantic_builder_valid",
@@ -3606,7 +3674,17 @@ class StagedHostIntakeTests(unittest.TestCase):
 
     def test_filename_collision_is_rejected_without_overwrite(self):
         target = self.inputs / "cycle-same.json"
-        target.write_text("canonical", encoding="utf-8")
+        promoted_bytes = json.dumps(
+            sample_input(cycle_id="cycle-same"),
+            indent=2,
+        ).encode("utf-8")
+        target.write_bytes(promoted_bytes)
+        marker = marker_path(self.inputs, target.name)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            f"{target.name}@sha256:{content_sha256(target)}\n",
+            encoding="utf-8",
+        )
         self.write(
             "cycle-same.json",
             sample_input(cycle_id="cycle-new"),
@@ -3617,7 +3695,7 @@ class StagedHostIntakeTests(unittest.TestCase):
             "staged_input_filename_collision:cycle-same.json",
             refusals[0]["reason"],
         )
-        self.assertEqual(target.read_text(), "canonical")
+        self.assertEqual(target.read_bytes(), promoted_bytes)
 
     def test_persisted_cycle_id_collision_is_rejected(self):
         value = sample_input(cycle_id="cycle-existing")
@@ -3751,6 +3829,193 @@ class StagedHostIntakeTests(unittest.TestCase):
         self.assertTrue(is_promoted_input(legacy))
 
 
+class UnvalidatedCanonicalQuarantineTests(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="host-unvalidated-"))
+        self.staging = self.root / "host_staging"
+        self.inputs = self.root / "host_input"
+        self.staging.mkdir()
+        self.inputs.mkdir()
+        (self.inputs / ".promotion_policy.json").write_text(
+            json.dumps({"schema_version": 1, "legacy_files": []}),
+            encoding="utf-8",
+        )
+
+    def write_input(self, name, body):
+        path = self.inputs / name
+        if isinstance(body, bytes):
+            path.write_bytes(body)
+        else:
+            path.write_text(body, encoding="utf-8")
+        return path
+
+    def write_staging(self, name, value):
+        path = self.staging / name
+        text = value if isinstance(value, str) else json.dumps(value, indent=2)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def quarantine_archive(self, name, digest):
+        path = pathlib.Path(name)
+        return (
+            self.staging / "rejected" / "unvalidated"
+            / f"{path.stem}-{digest}{path.suffix}"
+        )
+
+    def marker_archive(self, name, digest):
+        path = pathlib.Path(name)
+        return (
+            self.staging / "rejected" / "unvalidated"
+            / f"{path.stem}-{digest}{path.suffix}"
+        )
+
+    def test_missing_marker_quarantines_exact_bytes_and_is_idempotent(self):
+        body = b'{"cycle_id":"cycle-quarantine"}\n'
+        self.write_input("cycle-quarantine.json", body)
+
+        promoted, refusals = process_staging(self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, [])
+        self.assertEqual([row["input"] for row in refusals], [
+            "cycle-quarantine.json",
+        ])
+        self.assertIn(
+            "host_input_not_promoted:cycle-quarantine.json",
+            refusals[0]["reason"],
+        )
+        digest = hashlib.sha256(body).hexdigest()
+        archive = self.quarantine_archive("cycle-quarantine.json", digest)
+        self.assertEqual(archive.read_bytes(), body)
+        self.assertFalse((self.inputs / "cycle-quarantine.json").exists())
+        self.assertEqual(verify_canonical_inputs(self.inputs), [])
+
+        self.write_input("cycle-quarantine.json", body)
+        promoted_again, refusals_again = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+
+        self.assertEqual(promoted_again, [])
+        self.assertEqual([row["input"] for row in refusals_again], [
+            "cycle-quarantine.json",
+        ])
+        self.assertEqual(archive.read_bytes(), body)
+        self.assertFalse((self.inputs / "cycle-quarantine.json").exists())
+        self.assertEqual(verify_canonical_inputs(self.inputs), [])
+
+    def test_mismatched_marker_quarantines_marker_bytes_exactly(self):
+        body = b'{"cycle_id":"cycle-marker"}\n'
+        marker_bytes = b"cycle-marker.json@sha256:deadbeef\n"
+        self.write_input("cycle-marker.json", body)
+        marker = marker_path(self.inputs, "cycle-marker.json")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(marker_bytes)
+
+        promoted, refusals = process_staging(self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, [])
+        self.assertEqual([row["input"] for row in refusals], [
+            "cycle-marker.json",
+        ])
+        source_digest = hashlib.sha256(body).hexdigest()
+        marker_digest = hashlib.sha256(marker_bytes).hexdigest()
+        source_archive = self.quarantine_archive(
+            "cycle-marker.json",
+            source_digest,
+        )
+        marker_archive_path = self.marker_archive(
+            "cycle-marker.json.sha256",
+            marker_digest,
+        )
+        self.assertEqual(source_archive.read_bytes(), body)
+        self.assertEqual(marker_archive_path.read_bytes(), marker_bytes)
+        self.assertFalse((self.inputs / "cycle-marker.json").exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(verify_canonical_inputs(self.inputs), [])
+
+    def test_accepted_input_never_moves_even_if_parse_fails(self):
+        body = b'{"cycle_id":"accepted"\n'
+        self.write_input("accepted.json", body)
+
+        with self.assertRaises(StagingIntakeInfrastructureError) as ctx:
+            process_staging(
+                self.staging,
+                self.inputs,
+                records=[{
+                    "record_type": "cycle_receipt",
+                    "record_id": "cycle-receipt:cycle-accepted",
+                    "payload": {
+                        "snapshot_id": "accepted:abc123",
+                        "cycle_id": "cycle-accepted",
+                    },
+                }],
+            )
+
+        self.assertIn("host_input_already_accepted:accepted.json", str(ctx.exception))
+        self.assertEqual((self.inputs / "accepted.json").read_bytes(), body)
+        self.assertFalse((self.staging / "rejected").exists())
+
+    def test_accepted_input_never_moves_when_cycle_id_matches_receipt(self):
+        body = json.dumps({"cycle_id": "cycle-accepted"}).encode("utf-8")
+        self.write_input("fresh.json", body)
+
+        with self.assertRaises(StagingIntakeInfrastructureError) as ctx:
+            process_staging(
+                self.staging,
+                self.inputs,
+                records=[{
+                    "record_type": "cycle_receipt",
+                    "record_id": "cycle-receipt:cycle-accepted",
+                    "payload": {
+                        "snapshot_id": "other:abc123",
+                        "cycle_id": "cycle-accepted",
+                    },
+                }],
+            )
+
+        self.assertIn("host_input_already_accepted:fresh.json", str(ctx.exception))
+        self.assertEqual((self.inputs / "fresh.json").read_bytes(), body)
+        self.assertFalse((self.staging / "rejected").exists())
+
+    def test_unvalidated_poison_does_not_block_valid_staging_candidate(self):
+        poison = b'{"cycle_id":"cycle-poison"}\n'
+        self.write_input("cycle-poison.json", poison)
+        self.write_staging(
+            "cycle-v89.semantic.json",
+            semantic_candidate(),
+        )
+
+        promoted, refusals = process_staging(self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, ["cycle-v89.json"])
+        self.assertEqual([row["input"] for row in refusals], [
+            "cycle-poison.json",
+        ])
+        digest = hashlib.sha256(poison).hexdigest()
+        archive = self.quarantine_archive("cycle-poison.json", digest)
+        self.assertEqual(archive.read_bytes(), poison)
+        self.assertFalse((self.inputs / "cycle-poison.json").exists())
+        self.assertTrue((self.inputs / "cycle-v89.json").exists())
+        self.assertEqual(verify_canonical_inputs(self.inputs), [])
+
+    def test_unvalidated_archive_collision_fails_closed_without_overwrite(self):
+        body = b'{"cycle_id":"cycle-collision"}\n'
+        self.write_input("cycle-collision.json", body)
+        digest = hashlib.sha256(body).hexdigest()
+        archive = self.quarantine_archive("cycle-collision.json", digest)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"preexisting-different-bytes")
+
+        with self.assertRaises(StagingIntakeInfrastructureError) as ctx:
+            process_staging(self.staging, self.inputs, records=[])
+
+        self.assertIn("rejected_archive_collision", str(ctx.exception))
+        self.assertEqual((self.inputs / "cycle-collision.json").read_bytes(), body)
+        self.assertEqual(
+            archive.read_bytes(),
+            b"preexisting-different-bytes",
+        )
+
+
 class StagedWorkflowContractTests(unittest.TestCase):
     def test_promoting_workflow_is_serial_and_fails_publication_errors(self):
         root = code_root()
@@ -3785,5 +4050,461 @@ class StagedWorkflowContractTests(unittest.TestCase):
         self.assertIn("steps.intake.outputs.promoted != '0'", text)
 
 
+class SemanticScheduleErrorsUseFilledContextTests(unittest.TestCase):
+    def test_absent_mechanical_constants_report_no_extra_schedule_errors(self):
+        from .schedule_ledger import load_schedule_contract
+        from .staged_intake import _semantic_schedule_errors
+
+        root = pathlib.Path(tempfile.mkdtemp(prefix="schedule-fill-"))
+        (root / "runs").mkdir()
+        (root / "runs" / "SCHEDULE.json").write_text(json.dumps({
+            "schema_version": 1,
+            "enabled": True,
+            "task_id": "synthetic-hourly",
+            "task_name": "synthetic-hourly",
+            "timezone": "UTC",
+            "cadence_minutes": 60,
+            "anchor_at": "2026-10-12T08:57:00+00:00",
+            "grace_minutes": 30,
+            "source_max_age_minutes": 30,
+            "accounting_window_hours": 48,
+            "min_workflow_version": 2,
+            "effective_core_commit": "a" * 40,
+            "effective_prompt_sha256": "b" * 64,
+            "effective_host_input_schema_version": 1,
+        }), encoding="utf-8")
+        contract = load_schedule_contract(root)
+        context = {
+            "platform_run_id": None,
+            "expected_slot": "2026-10-12T08:57:00+00:00",
+            "started_at": "2026-10-12T09:01:56+00:00",
+            "source_observed_at": "2026-10-12T09:24:37+00:00",
+            "trigger": "scheduled",
+            "intervention": "none",
+        }
+        value = {
+            "cycle_id": "cycle-20261012T090156Z-fill",
+            "as_of": "2026-10-12T09:24:37+00:00",
+            "schedule_context": dict(context),
+        }
+        explicit = dict(value, schedule_context={
+            **context,
+            "schema_version": 2,
+            "task_id": contract["task_id"],
+            "platform_run_id_status": "unavailable",
+        })
+
+        absent_errors = _semantic_schedule_errors(
+            value, input_dir=root / "host_input", contract=contract,
+        )
+        explicit_errors = _semantic_schedule_errors(
+            explicit, input_dir=root / "host_input", contract=contract,
+        )
+
+        self.assertEqual(absent_errors, explicit_errors)
+        for code in ("schedule_context_schema_version",
+                     "schedule_context_task_id",
+                     "schedule_context_platform_run_id"):
+            self.assertFalse(any(e.startswith(code) for e in absent_errors))
+        self.assertNotIn("schema_version", value["schedule_context"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdleHistoryRefreshTests(unittest.TestCase):
+    def test_idle_refresh_does_not_revalidate_unsurfaced_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            staging, inputs = root / "host_staging", root / "host_input"
+            rejected = staging / "rejected"
+            rejected.mkdir(parents=True)
+            inputs.mkdir()
+            (inputs / ".promotion_policy.json").write_text(json.dumps({
+                "schema_version": 1, "legacy_files": [],
+            }))
+            history = []
+            for index in range(3):
+                name = f"cycle-old-{index}.semantic.json"
+                archive = f"archive-{index}.json"
+                (rejected / archive).write_text(json.dumps({
+                    "semantic_input_schema_version": 1,
+                    "cycle_id": f"cycle-old-{index}",
+                }))
+                history.append({
+                    "input": name, "archive": archive,
+                    "candidate_id": f"{name}@sha256:{index}",
+                })
+            ledger = rejected / "REJECTIONS.jsonl"
+            body = "".join(json.dumps(row) + "\n" for row in history)
+            ledger.write_text(body)
+            (staging / "FEEDBACK.json").write_text(json.dumps({"refused": []}))
+            with patch(
+                "runtime.staged_intake._semantic_reason",
+                return_value=(None, None, []),
+            ) as revalidate:
+                promoted, refused = process_staging(
+                    staging, inputs, records=[], refresh_feedback=True,
+                )
+            revalidate.assert_not_called()
+            self.assertEqual((promoted, refused), ([], []))
+            self.assertEqual(ledger.read_text(), body)
+
+
+class FocusedRunFullReviewFieldTests(unittest.TestCase):
+    def test_forecast_in_focused_run_is_dropped_with_warning(self):
+        from runtime.staged_intake import _drop_focused_full_review_fields
+        value = {
+            "host_work": {"work_id": "w"},
+            "forecast_registrations": [{"forecast_id": "f"}],
+            "order_instruction_activity": [{"operation": "create"}],
+            "findings": [],
+        }
+        cleaned, warnings = _drop_focused_full_review_fields(value)
+        self.assertNotIn("forecast_registrations", cleaned)
+        self.assertIn("order_instruction_activity", cleaned)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("/forecast_registrations", warnings[0])
+
+    def test_full_review_is_untouched(self):
+        from runtime.staged_intake import _drop_focused_full_review_fields
+        value = {"forecast_registrations": [{"forecast_id": "f"}]}
+        cleaned, warnings = _drop_focused_full_review_fields(value)
+        self.assertIs(cleaned, value)
+        self.assertEqual(warnings, ())
+
+
+class CandidateCrashRefusalTests(unittest.TestCase):
+    """Desk validation round 5 L33: a semantic candidate whose validation
+    raised (``"decision": null``, an enum sent as a list, an int where a
+    list goes) aborted the whole intake run. The file stayed in
+    host_staging/, the host got no refusal, and every later-sorted candidate
+    was blocked. It is now an archived staged_candidate_crash refusal."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="crash-intake-")
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.staging = self.root / "host_staging"
+        self.inputs = self.root / "host_input"
+        self.staging.mkdir()
+        self.inputs.mkdir()
+        (self.inputs / ".promotion_policy.json").write_text(
+            json.dumps({"schema_version": 1, "legacy_files": []}),
+            encoding="utf-8",
+        )
+
+    def stage(self, name, value):
+        (self.staging / name).write_text(
+            json.dumps(value, indent=2), encoding="utf-8")
+
+    def stage_pair(self, mutate):
+        bad = attested_semantic_candidate()
+        bad["cycle_id"] = "cycle-a-bad"
+        mutate(bad)
+        good = attested_semantic_candidate()
+        good["cycle_id"] = "cycle-b-good"
+        self.stage("cycle-a-bad.semantic.json", bad)
+        self.stage("cycle-b-good.semantic.json", good)
+
+    def ledger(self):
+        path = self.staging / "rejected" / "REJECTIONS.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_crash_is_refused_archived_and_the_next_candidate_promotes(self):
+        self.stage_pair(lambda value: value.__setitem__("decision", None))
+
+        with patch("sys.stderr"):
+            promoted, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, ["cycle-b-good.json"])
+        self.assertEqual(len(refusals), 1)
+        refusal = refusals[0]
+        self.assertEqual(refusal["input"], "cycle-a-bad.semantic.json")
+        self.assertIn(
+            "staged_candidate_crash:AttributeError|'NoneType' object has no "
+            "attribute 'get'",
+            refusal["reason"],
+        )
+        self.assertFalse(refusal["erased"])
+        self.assertTrue((self.staging / "rejected" / refusal["archive"])
+                        .is_file())
+        self.assertFalse(
+            (self.staging / "cycle-a-bad.semantic.json").exists())
+        self.assertEqual(
+            [row["candidate_id"] for row in self.ledger()],
+            [refusal["candidate_id"]],
+        )
+        self.assertEqual(self.ledger()[0]["codes"], [
+            "staged_candidate_crash:AttributeError|'NoneType' object has no "
+            "attribute 'get'",
+        ])
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        fixes = feedback["refused"][-1]["what_to_fix"]
+        self.assertEqual(fixes[0]["code"], "staged_candidate_crash")
+        self.assertIn("wrong type", fixes[0]["means"])
+        self.assertEqual(
+            feedback["staging_intake"]["promoted"], ["cycle-b-good.json"])
+
+    def test_every_round_five_shape_is_refused_never_promoted(self):
+        shapes = {
+            "decision_string": lambda v: v.__setitem__("decision", "WAIT"),
+            "findings_int": lambda v: v.__setitem__("findings", 3),
+            "research_int": lambda v: v.__setitem__("research", 7),
+            "overlap_list": lambda v: v["market_sessions"].__setitem__(
+                "overlap", ["both_open"]),
+        }
+        for label, mutate in shapes.items():
+            with self.subTest(label):
+                self.setUp()
+                self.stage_pair(mutate)
+                with patch("sys.stderr"):
+                    promoted, refusals = process_staging(
+                        self.staging, self.inputs, records=[])
+                self.assertEqual(promoted, ["cycle-b-good.json"])
+                self.assertEqual(
+                    [row["input"] for row in refusals],
+                    ["cycle-a-bad.semantic.json"],
+                )
+                self.assertIn("staged_candidate_crash:", refusals[0]["reason"])
+                self.assertFalse((self.inputs / "cycle-a-bad.json").exists())
+
+    def test_main_reports_a_handled_refusal_not_a_process_failure(self):
+        self.stage_pair(lambda value: value.__setitem__("decision", None))
+        with patch("runtime.staged_intake.load_journal_records",
+                   return_value=[]), patch("sys.stderr"), patch("sys.stdout"):
+            code = main([
+                "--staging-dir", str(self.staging),
+                "--input-dir", str(self.inputs),
+            ])
+        # 2 = refused input handled; 1 is reserved for process failures.
+        self.assertEqual(code, 2)
+        self.assertTrue((self.inputs / "cycle-b-good.json").exists())
+
+    def test_idle_refresh_and_a_corrected_retry_survive_the_crash_refusal(self):
+        self.stage_pair(lambda value: value.__setitem__("findings", 3))
+        with patch("sys.stderr"):
+            _, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+            self.assertEqual(
+                process_staging(self.staging, self.inputs, records=[],
+                                refresh_feedback=True),
+                ([], []),
+            )
+            fixed = semantic_candidate()
+            fixed["cycle_id"] = "cycle-a-bad"
+            fixed["corrects_candidate_id"] = refusals[0]["candidate_id"]
+            self.stage("cycle-a-bad-2.semantic.json", fixed)
+            promoted, retry_refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertEqual(retry_refusals, [])
+        self.assertEqual(promoted, ["cycle-a-bad-2.json"])
+
+    def test_a_crash_outside_the_semantic_builder_is_refused_too(self):
+        self.stage_pair(lambda value: None)
+        real = _retry_preflight_codes_for_value
+
+        def raising(value, **kwargs):
+            if kwargs["input_name"].startswith("cycle-a-bad"):
+                raise KeyError("decision")
+            return real(value, **kwargs)
+
+        with patch("runtime.staged_intake._retry_preflight_codes_for_value",
+                   side_effect=raising), patch("sys.stderr"):
+            promoted, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertEqual(promoted, ["cycle-b-good.json"])
+        # Only the type: a KeyError message can quote candidate data.
+        self.assertTrue(refusals[0]["reason"].endswith(
+            ":staged_candidate_crash:KeyError"))
+        self.assertTrue(refusals[0]["archive"])
+
+    def test_a_crashing_candidate_carrying_a_credential_is_erased(self):
+        def mutate(value):
+            value["decision"] = None
+            value["research"][0]["api_key"] = "sk-" + "a" * 24
+
+        self.stage_pair(mutate)
+        with patch("sys.stderr"):
+            _, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertTrue(refusals[0]["erased"])
+        self.assertIsNone(refusals[0]["archive"])
+        self.assertIn("capture_unredacted_credential:", refusals[0]["reason"])
+        self.assertEqual(self.ledger()[0]["erasure_reason"],
+                         "unredacted_credential")
+
+
+    def test_a_refused_candidate_with_a_raw_account_row_stays_private(self):
+        """Round 4 (bookreconcile1): a raw IBKR positions row in follow-up
+        evidence was archived in host_staging/rejected as it came. Every
+        figure here is invented."""
+        row = {"contract_description": "QRS", "position": 70707,
+               "market_value": 7777.77, "unrealized_pnl": -5555.55}
+
+        def mutate(value):
+            value["decision"] = None
+            value["instruction_lifecycle_updates"] = [{"evidence": [
+                {"tool": "get account positions",
+                 "result": {"positions": [row]}}]}]
+
+        self.stage_pair(mutate)
+        source = self.staging / "cycle-a-bad.semantic.json"
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        private = self.root / "private"
+        with patch.dict("os.environ", {"SOVEREIGN_PRIVATE_ROOT": str(private)}), \
+                patch("sys.stderr"):
+            promoted, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertEqual(promoted, ["cycle-b-good.json"])
+        refusal = refusals[0]
+        self.assertTrue(refusal["erased"])
+        self.assertIsNone(refusal["archive"])
+        # The refusal reason is unchanged; the erasure says why.
+        self.assertNotIn("raw_account_shapes", refusal["reason"])
+        self.assertEqual(refusal["erasure_reason"], "raw_account_shapes")
+        published = [path for path in self.staging.rglob("*.json")
+                     if "7777.77" in path.read_text()]
+        self.assertEqual(published, [])
+        self.assertFalse(source.exists())
+        ledger = self.ledger()[0]
+        self.assertEqual((ledger["sha256"], ledger["erased"],
+                          ledger["erasure_reason"]),
+                         (digest, True, "raw_account_shapes"))
+        kept = private / "refused" / f"cycle-a-bad.semantic-{digest}.json"
+        self.assertEqual(hashlib.sha256(kept.read_bytes()).hexdigest(),
+                         digest)
+
+    def test_a_hyphenated_account_field_is_withheld_too(self):
+        """Round 5: the prefilter missed spellings the parser reads, so
+        intake archived this refusal publicly. Invented figure."""
+        def mutate(value):
+            value["decision"] = None
+            value["instruction_lifecycle_updates"] = [{"evidence": [
+                {"tool": "get account summary",
+                 "result": {"Accrued-Cash": 98765.43}}]}]
+
+        self.stage_pair(mutate)
+        private = self.root / "private"
+        with patch.dict("os.environ", {"SOVEREIGN_PRIVATE_ROOT": str(private)}), \
+                patch("sys.stderr"):
+            _, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertTrue(refusals[0]["erased"])
+        self.assertEqual([path for path in self.staging.rglob("*.json")
+                          if "98765.43" in path.read_text()], [])
+
+    def test_a_refused_candidate_without_raw_rows_is_archived_as_before(self):
+        self.stage_pair(lambda value: value.__setitem__("decision", None))
+        with patch("sys.stderr"):
+            _, refusals = process_staging(
+                self.staging, self.inputs, records=[])
+        self.assertFalse(refusals[0]["erased"])
+        self.assertTrue((self.staging / "rejected"
+                         / refusals[0]["archive"]).is_file())
+        self.assertNotIn("erasure_reason", refusals[0])
+
+class RollExpiryChoiceWarningTests(unittest.TestCase):
+    """OPERATOR_PREFERENCES.md "Roll expiry" (operator 2026-10-28: "I would
+    have probably gone for the furthest expiration"): a ROLL whose decision
+    does not say which expiry it took is promoted with a warning, never
+    refused."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="roll-expiry-")
+        self.addCleanup(temporary.cleanup)
+        root = pathlib.Path(temporary.name)
+        self.staging = root / "host_staging"
+        self.inputs = root / "host_input"
+        self.staging.mkdir()
+        self.inputs.mkdir()
+        (self.inputs / ".promotion_policy.json").write_text(
+            json.dumps({"schema_version": 1, "legacy_files": []}),
+            encoding="utf-8",
+        )
+
+    def staged_warnings(self, value):
+        (self.staging / f"{value['cycle_id']}.semantic.json").write_text(
+            json.dumps(value, indent=2), encoding="utf-8",
+        )
+        promoted, refusals = process_staging(
+            self.staging, self.inputs, records=[],
+        )
+        self.assertEqual(refusals, [], refusals and refusals[0]["reason"])
+        canonical = json.loads(
+            (self.inputs / promoted[0]).read_text(encoding="utf-8"),
+        )
+        return (canonical.get("staging_admission") or {}).get(
+            "quality_warnings", [])
+
+    def test_a_roll_that_states_its_expiry_choice_is_not_warned(self):
+        for index, (field, text) in enumerate((
+            ("rationale_one_line",
+             "Furthest listed expiry, strike improved for a 0.50 credit."),
+            ("rationale", "Nearer than furthest: the 2028 leg had no bid."),
+        )):
+            with self.subTest(field=field):
+                value = instruction_run()
+                value["cycle_id"] = f"cycle-roll-stated-{index}"
+                target = (value["decision"] if field == "rationale"
+                          else value["decision"]["instruction"])
+                target[field] = text
+                self.assertNotIn(UNSTATED_CODE, self.staged_warnings(value))
+
+    def test_a_roll_that_does_not_state_it_is_promoted_with_the_warning(self):
+        value = instruction_run()
+        self.assertIn(UNSTATED_CODE, self.staged_warnings(value))
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text(encoding="utf-8"))
+        self.assertIn(
+            UNSTATED_CODE,
+            feedback["staging_intake"]["promoted_with_warnings"][0][
+                "quality_warnings"],
+        )
+
+    def test_an_instruction_that_is_not_a_roll_is_not_warned(self):
+        value = instruction_run()
+        value["cycle_id"] = "cycle-not-a-roll"
+        value["decision"]["instruction"]["action"] = "SELL_TO_OPEN"
+        self.assertNotIn(UNSTATED_CODE, self.staged_warnings(value))
+
+
+class OptionTickWarningTests(unittest.TestCase):
+    """Instruction 100 (2026-10-28) was staged at limit 32.725, which IBKR
+    rejects or adjusts at transmit: a limit off every valid option tick is
+    promoted with a warning, never refused."""
+
+    setUp = RollExpiryChoiceWarningTests.setUp
+    staged_warnings = RollExpiryChoiceWarningTests.staged_warnings
+
+    def covered_call(self, limit_price):
+        value = instruction_run()
+        value["cycle_id"] = f"cycle-call-{limit_price}".replace(".", "-")
+        instruction = value["decision"]["instruction"]
+        del instruction["legs"], instruction["side"]
+        instruction.update({
+            "action": "SELL_TO_OPEN", "symbol": "QKVQ",
+            "contract_description": "QKVQ JAN 19 '29 100 Call",
+            "contract_id_ex": "923534447@SMART", "limit_price": limit_price,
+        })
+        return value
+
+    def test_a_limit_off_its_tick_is_promoted_with_the_warning(self):
+        self.assertIn(OFF_TICK_CODE,
+                      self.staged_warnings(self.covered_call(32.725)))
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text(encoding="utf-8"))
+        self.assertIn(
+            OFF_TICK_CODE,
+            feedback["staging_intake"]["promoted_with_warnings"][0][
+                "quality_warnings"],
+        )
+
+    def test_limits_on_a_valid_tick_are_not_warned(self):
+        # The roll: IBKR combo limit -1.10, decision limit_price +1.10.
+        for value in (self.covered_call(32.70), self.covered_call(2.83),
+                      instruction_run(limit_price=1.10)):
+            with self.subTest(cycle_id=value["cycle_id"]):
+                self.assertNotIn(OFF_TICK_CODE, self.staged_warnings(value))

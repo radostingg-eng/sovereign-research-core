@@ -1,12 +1,17 @@
+import copy
+import hashlib
+import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from .feedback_diet import load_read_model
 from .audit_store import AuditJournal
 from .host_publication import content_sha256, marker_path
 from .integrity import load_journal_records
@@ -189,7 +194,7 @@ def full_cycle_input(**over):
             },
             {
                 "candidate_id": "value_alternative",
-                "instrument": "ADBE",
+                "instrument": "QQQQ",
                 "strategy_family": "quality_at_discount",
                 "trigger": "Recent earnings.",
                 "selected": False,
@@ -596,7 +601,9 @@ class InputValidationTests(unittest.TestCase):
 
         def refuse(_data, _name, **kwargs):
             captured.update(kwargs)
-            return ["stop_before_execution"]
+            # Unknown codes are best-effort by default; a strict-core base
+            # is needed to stop before execution.
+            return ["schedule_context_required:stop_before_execution"]
 
         class Journal:
             def read(self):
@@ -956,6 +963,31 @@ class FullCycleEnvelopeValidationTests(unittest.TestCase):
         self.assertIn(
             "goal_close_invalid:0:unexpected_field_status", errors)
 
+    def test_late_goal_invalidation_warns_only_after_the_cutover(self):
+        close = goal_close(
+            closure_basis="invalidated",
+            invalidation_reason="The deadline passed short of the target.",
+        )
+        close.pop("observed_value")
+        data = full_cycle_input(
+            as_of="2026-09-17T15:00:00Z",
+            goal_observations=[close],
+        )
+        warning = "goal_invalidation_after_deadline:0:goal-one"
+        cutover = "runtime.miss_scoring_cutover.MISS_SCORING_EFFECTIVE_AT"
+        with patch(cutover, "2026-09-18T00:00:00Z"):
+            before = validate_input(
+                data, "v2.json", records=[open_goal_record()])
+        with patch(cutover, "2026-09-01T00:00:00Z"):
+            after = validate_input(
+                data, "v2.json", records=[open_goal_record()])
+        self.assertNotIn(warning, before)
+        self.assertIn(warning, after)
+        self.assertFalse([
+            error for error in [*before, *after]
+            if error.startswith("goal_close_invalid")
+        ])
+
     def test_goal_close_requires_an_existing_open_goal(self):
         data = full_cycle_input(
             as_of="2026-09-17T15:00:00Z",
@@ -996,7 +1028,7 @@ class FullCycleEnvelopeValidationTests(unittest.TestCase):
 
     def test_only_exact_legacy_input_can_replay_without_goal_mode(self):
         legacy_path = pathlib.Path(
-            "host_input/cycle-20260917T145856Z-r41d7.json")
+            "host_input/cycle-20260917T145856Z-syn01.json")
         legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
         self.assertEqual(input_fingerprint(legacy), "74c9e9974fa2248e")
         errors = validate_input(legacy, legacy_path.name, records=[])
@@ -1004,7 +1036,7 @@ class FullCycleEnvelopeValidationTests(unittest.TestCase):
             error.startswith("goal_mode_invalid:") for error in errors))
 
         changed = json.loads(json.dumps(legacy))
-        changed["cycle_id"] = "cycle-20260917T145856Z-r41d7-copy"
+        changed["cycle_id"] = "cycle-20260917T145856Z-syn01-copy"
         self.assertIn(
             "goal_mode_invalid:0:missing",
             validate_input(changed, "copy.json", records=[]),
@@ -1211,6 +1243,43 @@ class FullCycleEnvelopeValidationTests(unittest.TestCase):
 
 
 class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
+    def test_misplaced_semantic_source_is_normalized_before_execution(self):
+        from .run_host_cycle import _load_execution_document
+        from .test_semantic_candidate import semantic_candidate
+
+        semantic = semantic_candidate()
+        semantic["host_input_schema_version"] = 4
+
+        with tempfile.TemporaryDirectory(prefix="misplaced-semantic-") as temp:
+            root = pathlib.Path(temp)
+            inputs = root / "host_input"
+            inputs.mkdir()
+            path = inputs / "cycle-misplaced.json"
+            path.write_text(
+                json.dumps(semantic),
+                encoding="utf-8",
+            )
+
+            hydrated, normalized, was_normalized = (
+                _load_execution_document(
+                    path,
+                    input_dir=inputs,
+                    records=[],
+                )
+            )
+
+            self.assertTrue(was_normalized)
+            self.assertEqual(
+                hydrated["host_input_schema_version"],
+                4,
+            )
+            self.assertNotIn(
+                "semantic_input_schema_version",
+                hydrated,
+            )
+            self.assertIn("cognitive_stages", hydrated)
+            self.assertNotIn("stage_outputs", hydrated)
+            self.assertIn("cognitive_stages", normalized)
     def test_v2_persists_the_full_plan(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="full-host-cycle-"))
         inputs = directory / "host_input"
@@ -1249,8 +1318,8 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
             director["research_agenda"]["candidates"][0]["candidate_id"],
             "macro_specialist",
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(
             feedback["reliability"]["candidate_attempts"][
                 "accepted_receipts"],
@@ -1322,9 +1391,8 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
                 row["payload"]["executor_origin"] == "local_primary"
                 for row in rows if row["record_type"] == "cycle_stage"
             ))
-            score = json.loads(
-                (inputs / "FEEDBACK.json").read_text(encoding="utf-8")
-            )["reliability"]["executor_provenance"]
+            score = load_read_model(
+                (inputs / "FEEDBACK.json"))["reliability"]["executor_provenance"]
             self.assertEqual(score["primary_only"], 1)
             self.assertEqual(score["fallback_involved"], 0)
             self.assertEqual(
@@ -1363,25 +1431,166 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
                 stage["executor_origin"] == "github_fallback"
                 for stage in fallback["stages"]
             ))
-            score = json.loads(
-                (inputs / "FEEDBACK.json").read_text(encoding="utf-8")
-            )["reliability"]["executor_provenance"]
+            score = load_read_model(
+                (inputs / "FEEDBACK.json"))["reliability"]["executor_provenance"]
             self.assertEqual(score["primary_only"], 1)
             self.assertEqual(score["fallback_only"], 1)
             self.assertEqual(score["fallback_involved"], 1)
             self.assertEqual(
                 score["queue_latency_seconds"]["measured_count"], 2
             )
+            # The Actions event executor of a deployment without a Mac
+            # (docs/NO_MAC_DEPLOYMENT.md) writes an honest receipt of its
+            # own origin, and it never counts as the Mac primary.
+            (inputs / "event.json").write_text(
+                json.dumps(full_cycle_input(cycle_id="cycle-event")),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "add", "host_input/event.json"],
+                cwd=root, check=True, capture_output=True,
+            )
+            subprocess.run(
+                ["git", "commit", "-m", "stage event input"],
+                cwd=root, check=True, capture_output=True,
+            )
+            with patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}):
+                code = main([
+                    "--input-dir", str(inputs),
+                    "--journal", str(journal),
+                    "--executor-origin", "github_event",
+                    "--min-input-age-minutes", "0",
+                ])
+            self.assertEqual(code, 0)
+            event = next(
+                row["payload"] for row in AuditJournal(journal).read()
+                if row["record_id"] == "cycle-receipt:cycle-event"
+            )
+            self.assertEqual(
+                event["executor_provenance"]["receipt_writer"], "github_event",
+            )
+            self.assertTrue(all(
+                stage["executor_origin"] == "github_event"
+                for stage in event["stages"]
+            ))
+            score = load_read_model(
+                (inputs / "FEEDBACK.json"))["reliability"]["executor_provenance"]
+            self.assertEqual(
+                (score["primary_only"], score["fallback_only"],
+                 score["fallback_involved"]),
+                (1, 2, 2),
+            )
+
+    def test_executor_receipt_records_identity_and_host_run_effort(self):
+        from .cycle_receipt import validate_audit_receipt_record
+
+        with tempfile.TemporaryDirectory(prefix="run-observations-") as temp:
+            root = pathlib.Path(temp)
+
+            def git(*args, date=None):
+                env = None
+                if date:
+                    env = {**os.environ,
+                           "GIT_AUTHOR_DATE": date,
+                           "GIT_COMMITTER_DATE": date}
+                return subprocess.run(
+                    ["git", *args], cwd=root, env=env, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "--initial-branch=main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.com")
+            staged = {
+                "cycle_id": "cycle-staged",
+                "schedule_context": {
+                    "started_at": "2026-10-27T09:58:00+00:00",
+                    "source_observed_at": "2026-10-27T10:15:00+00:00",
+                },
+                "evidence_calls": [{"tool_call_id": "e1"}],
+                "research": [{"tool_calls": [{"tool_call_id": "r1"},
+                                             {"tool_call_id": "r2"}]}],
+            }
+            staged_text = json.dumps(staged)
+            (root / "host_staging").mkdir()
+            (root / "host_staging" / "cycle.semantic.json").write_text(
+                staged_text, encoding="utf-8")
+            git("add", "host_staging/cycle.semantic.json")
+            git("commit", "-m", "Stage cycle",
+                date="2026-10-27T10:20:00+00:00")
+            inputs = root / "host_input"
+            inputs.mkdir()
+            (inputs / "cycle.json").write_text(
+                json.dumps(full_cycle_input()), encoding="utf-8")
+            git("add", "host_input/cycle.json")
+            git("commit", "-m", "host intake")
+            head = git("rev-parse", "HEAD")
+            journal = root / "audit.jsonl"
+
+            with patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}):
+                code = main([
+                    "--input-dir", str(inputs),
+                    "--journal", str(journal),
+                    "--executor-origin", "local_primary",
+                ])
+
+            # No pin exists here, so the identity does not match; the cycle
+            # still completes because the observation is never a gate.
+            self.assertEqual(code, 0)
+            record = next(
+                row for row in AuditJournal(journal).read()
+                if row["record_type"] == "cycle_receipt"
+            )
+            self.assertEqual(validate_audit_receipt_record(record), [])
+            receipt = record["payload"]
+            self.assertEqual(receipt["status"], "completed")
+            identity = receipt["runtime_identity"]
+            self.assertEqual(identity["checkout_commit"], head)
+            self.assertIsNone(identity["enabled"])
+            self.assertFalse(identity["matches"])
+            self.assertEqual(identity["problems"],
+                             ["schedule_contract_missing"])
+            metrics = receipt["host_run_metrics"]
+            self.assertEqual(metrics["candidate_bytes"],
+                             len(staged_text.encode("utf-8")))
+            self.assertEqual(metrics["counted_from"], "staged_candidate")
+            self.assertEqual(metrics["tool_calls"]["total"], 3)
+            self.assertEqual(metrics["started_to_staged_seconds"], 22 * 60)
+            self.assertEqual(metrics["unavailable"]["read_bytes"],
+                             "host_reads_not_observable")
+
+            (inputs / "manual.json").write_text(
+                json.dumps(full_cycle_input(cycle_id="cycle-manual")),
+                encoding="utf-8")
+            self.assertEqual(main([
+                "--input-dir", str(inputs), "--journal", str(journal),
+            ]), 0)
+            manual = next(
+                row["payload"] for row in AuditJournal(journal).read()
+                if row["record_id"] == "cycle-receipt:cycle-manual"
+            )
+            self.assertNotIn("runtime_identity", manual)
+            self.assertNotIn("host_run_metrics", manual)
 
     def test_runner_environment_mismatch_refuses_before_journal_write(self):
         with tempfile.TemporaryDirectory() as temp:
             journal = pathlib.Path(temp) / "journal.jsonl"
-            for origin, actions in (
-                ("github_fallback", "false"),
-                ("local_primary", "true"),
+            azure_job = "example-fallback-x1"
+            for origin, actions, execution in (
+                ("github_fallback", "false", ""),
+                ("github_event", "false", ""),
+                ("github_event", "true", azure_job),
+                ("local_primary", "true", ""),
+                ("azure_fallback", "false", ""),
+                ("azure_fallback", "true", azure_job),
+                ("local_primary", "false", azure_job),
             ):
-                with self.subTest(origin=origin), patch.dict(
-                    "os.environ", {"GITHUB_ACTIONS": actions}
+                with self.subTest(origin=origin, actions=actions,
+                                  execution=execution), patch.dict(
+                    "os.environ", {
+                        "GITHUB_ACTIONS": actions,
+                        "CONTAINER_APP_JOB_EXECUTION_NAME": execution,
+                    }
                 ):
                     with self.assertRaises(SystemExit) as stopped:
                         main([
@@ -1525,15 +1734,19 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
             goal_record["caused_by"],
             ["cycle-receipt:cycle-goal-one"],
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["goals"]["open_count"], 1)
         self.assertEqual(
             feedback["goals"]["open"][0]["goal_id"],
             "goal-one",
         )
 
-    def test_conflicting_goal_is_refused_before_second_receipt(self):
+    def test_conflicting_goal_is_quarantined_not_persisted(self):
+        # Warn-and-continue (operator decision 2026-10-13): a goal that
+        # conflicts with the open goal is a quality error. The cycle
+        # completes, but the conflicting goal is quarantined and never
+        # reaches the goal ledger.
         directory = pathlib.Path(tempfile.mkdtemp(prefix="goal-conflict-"))
         first_inputs = directory / "first"
         second_inputs = directory / "second"
@@ -1552,6 +1765,7 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
                 statement="Replace the open goal.",
             )],
         )
+        second["market_sessions"]["observed_at"] = "2026-09-16T15:00:00Z"
         for path, value in (
             (first_inputs / "first.json", first),
             (second_inputs / "second.json", second),
@@ -1565,19 +1779,356 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
             ]),
             0,
         )
+        main([
+            "--input-dir", str(second_inputs),
+            "--journal", str(journal_path),
+        ])
+
+        records = AuditJournal(journal_path).read()
+        goal_events = [
+            record for record in records
+            if record["record_type"] == "goal_event"
+        ]
+        self.assertEqual(len(goal_events), 1)
+        second_receipts = [
+            record for record in records
+            if record["record_type"] == "cycle_receipt"
+            and record["payload"]["cycle_id"] == "cycle-goal-two"
+        ]
+        if second_receipts:
+            quarantine = second_receipts[0]["payload"].get(
+                "admission_quarantine", [],
+            )
+            self.assertTrue(any(
+                "goal_observations" in row.get("action", "")
+                for row in quarantine
+            ))
+
+    def test_quarantined_cycle_is_not_seen_as_rewritten_on_next_pass(self):
+        # The receipt must fingerprint the file as loaded, not the copy
+        # admission quarantined; otherwise the next pass refuses it as
+        # input_changed_after_persist and it can never be recovered.
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="quarantine-id-"))
+        first_inputs = directory / "first"
+        second_inputs = directory / "second"
+        first_inputs.mkdir()
+        second_inputs.mkdir()
+        journal_path = directory / "journal.jsonl"
+        first = full_cycle_input(
+            cycle_id="cycle-goal-one",
+            goal_observations=[goal_creation()],
+        )
+        second = full_cycle_input(
+            cycle_id="cycle-goal-two",
+            as_of="2026-09-16T15:00:00Z",
+            goal_observations=[goal_creation(
+                created_at="2026-09-16T15:00:00Z",
+                statement="Replace the open goal.",
+            )],
+        )
+        second["market_sessions"]["observed_at"] = "2026-09-16T15:00:00Z"
+        (first_inputs / "first.json").write_text(
+            json.dumps(first), encoding="utf-8")
+        (second_inputs / "second.json").write_text(
+            json.dumps(second), encoding="utf-8")
+        args = ["--journal", str(journal_path)]
+        main(["--input-dir", str(first_inputs), *args])
+        main(["--input-dir", str(second_inputs), *args])
+        receipt = next(
+            record["payload"] for record in AuditJournal(journal_path).read()
+            if record["record_type"] == "cycle_receipt"
+            and record["payload"]["cycle_id"] == "cycle-goal-two"
+        )
+        self.assertTrue(receipt.get("admission_quarantine"))
+
+        main(["--input-dir", str(second_inputs), *args])
+
+        refusals = [
+            record["payload"]["reason"]
+            for record in AuditJournal(journal_path).read()
+            if record["record_type"] == "host_input_refusal"
+        ]
+        self.assertEqual(refusals, [])
+
+    def test_retrying_an_already_finalized_quarantined_cycle_does_not_mismatch(self):
+        # #416: the first successful run persisted this cycle's finalization
+        # "input" hash from the QUARANTINED data (admission dropped the
+        # duplicate goal_observations row), not the raw file. A later retry
+        # of the same already-finalized, already-receipted input -- the
+        # already_persisted/has_finalization recovery path in main(), which
+        # re-persists from the raw file it just loaded -- must not recompute
+        # a different hash and raise cycle_finalization_payload_mismatch
+        # forever on a cycle that never actually changed.
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="finalize-retry-"))
+        first_inputs = directory / "first"
+        second_inputs = directory / "second"
+        first_inputs.mkdir()
+        second_inputs.mkdir()
+        journal_path = directory / "journal.jsonl"
+        first = full_cycle_input(
+            cycle_id="cycle-goal-one", goal_observations=[goal_creation()],
+        )
+        second = full_cycle_input(
+            cycle_id="cycle-goal-two", as_of="2026-09-16T15:00:00Z",
+            goal_observations=[goal_creation(
+                created_at="2026-09-16T15:00:00Z",
+                statement="Replace the open goal.",
+            )],
+        )
+        second["market_sessions"]["observed_at"] = "2026-09-16T15:00:00Z"
+        (first_inputs / "first.json").write_text(
+            json.dumps(first), encoding="utf-8")
+        (second_inputs / "second.json").write_text(
+            json.dumps(second), encoding="utf-8")
+        args = ["--journal", str(journal_path)]
+        self.assertEqual(main(["--input-dir", str(first_inputs), *args]), 0)
+        self.assertEqual(main(["--input-dir", str(second_inputs), *args]), 0)
+
+        records = AuditJournal(journal_path).read()
+        receipt = next(
+            record["payload"] for record in records
+            if record["record_type"] == "cycle_receipt"
+            and record["payload"]["cycle_id"] == "cycle-goal-two"
+        )
+        self.assertTrue(receipt.get("admission_quarantine"))
+        self.assertEqual(receipt.get("finalization_schema_version"), 1)
+        self.assertTrue(any(
+            record["record_id"] == "cycle-finalization:cycle-goal-two"
+            for record in records
+        ))
+
+        # The retry is the regression: this used to raise
+        # ValueError("cycle_finalization_payload_mismatch:...") caught by
+        # main() and reported as an incomplete execution forever.
+        self.assertEqual(main(["--input-dir", str(second_inputs), *args]), 0)
         self.assertEqual(
-            main([
-                "--input-dir", str(second_inputs),
-                "--journal", str(journal_path),
-            ]),
-            1,
+            [
+                record["payload"]["reason"]
+                for record in AuditJournal(journal_path).read()
+                if record["record_type"] == "host_input_refusal"
+            ],
+            [],
         )
 
-        receipts = [
+    def test_retrying_a_cycle_finalized_by_run_one_after_a_stale_receipt_mismatch(self):
+        # #416 third attempt: the raw-data retry (attempt 1) and the
+        # receipt's OWN recorded admission_quarantine replay (attempt 2)
+        # both reconstruct what the ALREADY-PERSISTED receipt says was
+        # quarantined. That is exactly the gap in production: the receipt
+        # that stuck around was written BEFORE the quarantine that
+        # actually produced the finalized data -- e.g. an older admission
+        # pass recorded no quarantine at all (or a different one) for this
+        # cycle, and a LATER run_one() call re-admitted the same raw file
+        # under the CURRENT rules (same rules this test runs under,
+        # finding the same duplicate goal this suite already proves gets
+        # quarantined) and persisted the finalization from THAT admitted
+        # data -- never updating the receipt, because run_one() reuses an
+        # already-persisted receipt verbatim (ProductionHostExecutor.run).
+        # Replaying the STALE receipt's recorded quarantine (empty here)
+        # cannot reproduce data that was never derived from it, so a third
+        # attempt must re-run the CURRENT admission itself.
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="finalize-stale-receipt-"))
+        first_inputs = directory / "first"
+        second_inputs = directory / "second"
+        first_inputs.mkdir()
+        second_inputs.mkdir()
+        journal_path = directory / "journal.jsonl"
+        first = full_cycle_input(
+            cycle_id="cycle-goal-one", goal_observations=[goal_creation()],
+        )
+        second = full_cycle_input(
+            cycle_id="cycle-goal-two", as_of="2026-09-16T15:00:00Z",
+            goal_observations=[goal_creation(
+                created_at="2026-09-16T15:00:00Z",
+                statement="Replace the open goal.",
+            )],
+        )
+        second["market_sessions"]["observed_at"] = "2026-09-16T15:00:00Z"
+        (first_inputs / "first.json").write_text(
+            json.dumps(first), encoding="utf-8")
+        (second_inputs / "second.json").write_text(
+            json.dumps(second), encoding="utf-8")
+        args = ["--journal", str(journal_path)]
+        self.assertEqual(main(["--input-dir", str(first_inputs), *args]), 0)
+        self.assertEqual(main(["--input-dir", str(second_inputs), *args]), 0)
+
+        # Simulate the stale receipt: blank out the recorded quarantine, as
+        # an earlier admission pass (different code, or run before the
+        # goal that makes this one a duplicate was itself persisted) would
+        # have, while the finalization record -- written afterwards, by a
+        # later re-admission under today's rules -- still reflects the
+        # REAL quarantine this suite already proves happens for this
+        # input. Nothing else on the receipt's line changes.
+        lines = journal_path.read_text(encoding="utf-8").splitlines()
+        rewritten = []
+        tampered = False
+        for line in lines:
+            record = json.loads(line)
+            if record.get("record_id") == "cycle-receipt:cycle-goal-two":
+                self.assertTrue(record["payload"].get("admission_quarantine"))
+                record["payload"]["admission_quarantine"] = []
+                tampered = True
+            rewritten.append(json.dumps(record))
+        self.assertTrue(tampered)
+        journal_path.write_text(
+            "\n".join(rewritten) + "\n", encoding="utf-8")
+
+        records_before_retry = AuditJournal(journal_path).read()
+
+        # The retry is the regression: attempt 1 (raw data) and attempt 2
+        # (replaying the now-empty recorded quarantine) both fail to
+        # reproduce the finalized data; only a third attempt that re-runs
+        # CURRENT admission from scratch does.
+        self.assertEqual(main(["--input-dir", str(second_inputs), *args]), 0)
+
+        records_after_retry = AuditJournal(journal_path).read()
+        self.assertEqual(
+            [
+                record["payload"]["reason"]
+                for record in records_after_retry
+                if record["record_type"] == "host_input_refusal"
+            ],
+            [],
+        )
+        # No new journal records: the retry only verified, it did not
+        # write anything new.
+        self.assertEqual(
+            len(records_after_retry), len(records_before_retry),
+        )
+        before_ids = {r["record_id"] for r in records_before_retry}
+        after_ids = {r["record_id"] for r in records_after_retry}
+        self.assertEqual(before_ids, after_ids)
+
+    def test_retrying_a_finalized_cycle_after_a_later_record_changes_admission(self):
+        # cycle-20261028T052741Z-syn14 (2026-11-01): only the third
+        # attempt above (current admission) reproduced its finalized data,
+        # until a later cycle's opportunity event resolved a question one
+        # of its agenda candidates targeted. Current admission then
+        # quarantined that candidate too, recomputed a different input hash
+        # and failed every pass with cycle_finalization_payload_mismatch.
+        # Here a later cycle closes the goal whose being open made admission
+        # quarantine cycle-goal-two's goal creation.
+        directory = pathlib.Path(
+            tempfile.mkdtemp(prefix="finalize-later-record-"))
+        first_inputs = directory / "first"
+        second_inputs = directory / "second"
+        third_inputs = directory / "third"
+        for folder in (first_inputs, second_inputs, third_inputs):
+            folder.mkdir()
+        journal_path = directory / "journal.jsonl"
+        first = full_cycle_input(
+            cycle_id="cycle-goal-one", goal_observations=[goal_creation()],
+        )
+        second = full_cycle_input(
+            cycle_id="cycle-goal-two", as_of="2026-09-16T15:00:00Z",
+            goal_observations=[goal_creation(
+                goal_id="goal-two",
+                created_at="2026-09-16T15:00:00Z",
+                statement="Close a second evidence gap.",
+                success_metric="second_evidence_gaps",
+            )],
+        )
+        second["market_sessions"]["observed_at"] = "2026-09-16T15:00:00Z"
+        third = full_cycle_input(
+            cycle_id="cycle-goal-three", as_of="2026-09-17T15:00:00Z",
+            goal_observations=[goal_close()],
+        )
+        third["market_sessions"]["observed_at"] = "2026-09-17T15:00:00Z"
+        for folder, name, data in (
+            (first_inputs, "first.json", first),
+            (second_inputs, "second.json", second),
+            (third_inputs, "third.json", third),
+        ):
+            (folder / name).write_text(json.dumps(data), encoding="utf-8")
+        args = ["--journal", str(journal_path)]
+        self.assertEqual(main(["--input-dir", str(first_inputs), *args]), 0)
+        self.assertEqual(main(["--input-dir", str(second_inputs), *args]), 0)
+        self.assertEqual(main(["--input-dir", str(third_inputs), *args]), 0)
+        records = AuditJournal(journal_path).read()
+        self.assertTrue(any(
+            record["record_id"] == "cycle-finalization:cycle-goal-two"
+            for record in records
+        ))
+        self.assertTrue(any(
+            record["record_type"] == "goal_event"
+            and record["payload"].get("event") == "closed"
+            for record in records
+        ))
+
+        # The stale receipt of the test above: its recorded quarantine is
+        # not the one that produced the finalized data.
+        rewritten = []
+        for line in journal_path.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            if record.get("record_id") == "cycle-receipt:cycle-goal-two":
+                self.assertTrue(any(
+                    "goal_observations" in row.get("action", "")
+                    for row in record["payload"]["admission_quarantine"]
+                ))
+                record["payload"]["admission_quarantine"] = []
+            rewritten.append(json.dumps(record))
+        journal_path.write_text(
+            "\n".join(rewritten) + "\n", encoding="utf-8")
+        records_before_retry = AuditJournal(journal_path).read()
+
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            code = main(["--input-dir", str(second_inputs), *args])
+
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertNotIn("INCOMPLETE", output.getvalue())
+        records_after_retry = AuditJournal(journal_path).read()
+        self.assertEqual(
+            [r["record_id"] for r in records_after_retry],
+            [r["record_id"] for r in records_before_retry],
+        )
+        self.assertFalse([
+            record for record in records_after_retry
+            if record["record_type"] == "host_input_refusal"
+        ])
+
+    def _stale_refusal_profile(self, refused_at):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="stale-refusal-"))
+        (root / "runs").mkdir()
+        shutil.copy(
+            pathlib.Path(__file__).resolve().parent.parent
+            / "runs" / "SCHEDULE.json",
+            root / "runs" / "SCHEDULE.json",
+        )
+        inputs = root / "host_input"
+        inputs.mkdir()
+        path = inputs / "cycle.json"
+        path.write_text(
+            json.dumps(full_cycle_input(cycle_id="cycle-stale")),
+            encoding="utf-8",
+        )
+        journal_path = root / "journal.jsonl"
+        sha12 = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+        AuditJournal(journal_path).append(
+            record_id=f"host-input-refusal:cycle:{sha12}",
+            record_type="host_input_refusal",
+            agent="sovereign-runtime",
+            caused_by=(),
+            payload={"input": path.name, "input_sha256_12": sha12,
+                     "reason": "ValueError: old rule", "at": refused_at},
+        )
+        main(["--input-dir", str(inputs), "--journal", str(journal_path)])
+        return [
             record for record in AuditJournal(journal_path).read()
             if record["record_type"] == "cycle_receipt"
         ]
-        self.assertEqual(len(receipts), 1)
+
+    def test_refusal_before_gate_window_is_final(self):
+        contract = json.loads(
+            (pathlib.Path(__file__).resolve().parent.parent
+             / "runs" / "SCHEDULE.json").read_text(encoding="utf-8"))
+        activation = datetime.fromisoformat(
+            contract["reliability_gate_activation_at"])
+        before = (activation - timedelta(days=1)).isoformat()
+        after = (activation + timedelta(minutes=1)).isoformat()
+
+        self.assertEqual(self._stale_refusal_profile(before), [])
+        self.assertEqual(len(self._stale_refusal_profile(after)), 1)
 
     def test_goal_progress_is_persisted_and_exposed_without_closing(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="goal-progress-"))
@@ -1643,9 +2194,8 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
             payload["goal"]["statement"],
             goal_creation()["goal"]["statement"],
         )
-        feedback = json.loads(
-            (second_inputs / "FEEDBACK.json").read_text(
-                encoding="utf-8"))
+        feedback = load_read_model(
+            (second_inputs / "FEEDBACK.json"))
         row = feedback["goals"]["open"][0]
         self.assertEqual(row["source_cycle_id"], "cycle-goal-one")
         self.assertEqual(
@@ -1728,9 +2278,8 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
         self.assertEqual(payload["created_cycle_id"], "cycle-goal-one")
         self.assertEqual(payload["source_cycle_id"], "cycle-goal-close")
         self.assertEqual(payload["progress_count"], 1)
-        feedback = json.loads(
-            (input_dirs[-1] / "FEEDBACK.json").read_text(
-                encoding="utf-8"))
+        feedback = load_read_model(
+            (input_dirs[-1] / "FEEDBACK.json"))
         self.assertEqual(feedback["goals"]["open_count"], 0)
         row = feedback["goals"]["recent_closed"][0]
         self.assertEqual(row["terminal_status"], "met")
@@ -1839,10 +2388,105 @@ class FullCycleEnvelopeRunsEveryCommittedStageTests(unittest.TestCase):
         )
         self.assertEqual(payload["terminal_status"], "invalidated")
         self.assertNotIn("observed_value", payload)
-        feedback = json.loads(
-            (second_inputs / "FEEDBACK.json").read_text(
-                encoding="utf-8"))
+        feedback = load_read_model(
+            (second_inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["goals"]["invalidated_count"], 1)
+
+    def test_invalidation_after_the_deadline_is_recorded_missed(self):
+        """N10 (runtime/miss_scoring_cutover.py): after the cutover a goal
+        closed as invalidated past its deadline is a miss, with a warning,
+        and the close and the cycle are kept."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="goal-late-inval-"))
+        journal_path = directory / "journal.jsonl"
+        close = goal_close(
+            closure_basis="invalidated",
+            invalidation_reason=(
+                "The deadline passed before the gap reached zero."
+            ),
+        )
+        close.pop("observed_value")
+        cycles = [
+            full_cycle_input(
+                cycle_id="cycle-goal-one",
+                goal_observations=[goal_creation()],
+            ),
+            full_cycle_input(
+                cycle_id="cycle-goal-late",
+                as_of="2026-09-17T15:00:00Z",
+                goal_observations=[close],
+            ),
+        ]
+        sessions = cycles[1]["market_sessions"]
+        sessions["observed_at"] = "2026-09-17T15:00:00Z"
+        sessions["overlap"] = "both_open"
+        for market, local_time, next_open, next_close in (
+            (
+                sessions["markets"][0],
+                "2026-09-17T17:00:00+02:00",
+                "2026-09-18T09:00:00+02:00",
+                "2026-09-17T17:30:00+02:00",
+            ),
+            (
+                sessions["markets"][1],
+                "2026-09-17T11:00:00-04:00",
+                "2026-09-18T09:30:00-04:00",
+                "2026-09-17T16:00:00-04:00",
+            ),
+        ):
+            market["local_time"] = local_time
+            market["status"] = "open"
+            market["is_open"] = True
+            market["next_open"] = next_open
+            market["next_close"] = next_close
+        input_dirs = []
+        with patch(
+            "runtime.miss_scoring_cutover.MISS_SCORING_EFFECTIVE_AT",
+            "2026-09-01T00:00:00Z",
+        ):
+            for index, cycle in enumerate(cycles):
+                inputs = directory / f"cycle-{index}"
+                inputs.mkdir()
+                (inputs / "cycle.json").write_text(
+                    json.dumps(cycle), encoding="utf-8")
+                input_dirs.append(inputs)
+                self.assertEqual(
+                    main([
+                        "--input-dir", str(inputs),
+                        "--journal", str(journal_path),
+                    ]),
+                    0,
+                )
+
+        records = AuditJournal(journal_path).read()
+        payload = next(
+            record["payload"]
+            for record in records
+            if record["record_id"] == "goal:goal-one:closed:cycle-goal-late"
+        )
+        self.assertEqual(payload["terminal_status"], "missed")
+        self.assertEqual(payload["closure_basis"], "invalidated")
+        self.assertEqual(
+            payload["invalidation_declined"], "invalidation_after_deadline")
+        self.assertEqual(
+            payload["invalidation_reason"], close["invalidation_reason"])
+        self.assertNotIn("observed_value", payload)
+        receipt = next(
+            record["payload"]
+            for record in records
+            if record["record_id"] == "cycle-receipt:cycle-goal-late"
+        )
+        self.assertIn(
+            "goal_invalidation_after_deadline:0:goal-one",
+            receipt["admission_warnings"],
+        )
+        feedback = load_read_model(
+            (input_dirs[-1] / "FEEDBACK.json"))
+        self.assertEqual(feedback["goals"]["invalidated_count"], 0)
+        row = feedback["goals"]["recent_closed"][0]
+        self.assertEqual(row["terminal_status"], "missed")
+        self.assertEqual(row["scored_terminal_status"], "missed")
+        self.assertEqual(
+            feedback["goal_attribution"]["outcome_counts"]["missed"], 1)
 
 
 class EffectiveSnapshotPersistenceTests(unittest.TestCase):
@@ -1882,7 +2526,167 @@ class EffectiveSnapshotPersistenceTests(unittest.TestCase):
         self.assertEqual(payload["at"], "nested")
 
 
+class TwoLegRollOrderInstructionActivityTests(unittest.TestCase):
+    """A roll stages TWO distinct instructions (BUY to close, SELL to
+    open) in one cycle: two "create" rows sharing one cycle_id. Each leg's
+    own journal event must keep ITS OWN side/quantity/contract, not the
+    single cycle-wide decision.instruction -- otherwise reconciliation
+    cannot tell which leg an actual account order belongs to.
+    """
+
+    def test_each_legs_event_keeps_its_own_instruction_terms(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="two-leg-roll-"))
+        journal = AuditJournal(directory / "journal.jsonl")
+        leg1 = {
+            "action": "BUY_TO_CLOSE", "symbol": "QKVQ",
+            "contract_id_ex": "778311542@SMART", "quantity": 6,
+            "order_type": "LIMIT", "limit_price": 8.20,
+            "time_in_force": "DAY",
+        }
+        leg2 = {
+            "action": "SELL_TO_OPEN", "symbol": "QKVQ",
+            "contract_id_ex": "778311987@SMART", "quantity": 6,
+            "order_type": "LIMIT", "limit_price": 9.10,
+            "time_in_force": "DAY",
+        }
+        data = {
+            "as_of": "2026-10-26T14:05:00Z",
+            "decision": {
+                "status": "recommended",
+                # The single, cycle-wide composite: distinct from EITHER
+                # leg's own side/contract/limit_price.
+                "instruction": {
+                    "action": "ROLL", "symbol": "QKVQ", "quantity": 6,
+                    "order_type": "LIMIT", "limit_price": 0.90,
+                    "time_in_force": "DAY",
+                },
+                "ibkr_instruction_id": "4002",
+            },
+            "order_instructions": [
+                {"id": "4001", **leg1}, {"id": "4002", **leg2},
+            ],
+            "order_instruction_activity": [
+                {
+                    "operation": "create", "tool": "IBKR",
+                    "request": leg1, "result": {"id": "4001"},
+                    "instruction_id": "4001",
+                },
+                {
+                    "operation": "create", "tool": "IBKR",
+                    "request": leg2, "result": {"id": "4002"},
+                    "instruction_id": "4002",
+                },
+            ],
+        }
+        receipt = {"cycle_id": "cycle-two-leg-roll"}
+        journal.append(
+            record_id="cycle-receipt:cycle-two-leg-roll",
+            record_type="cycle_receipt",
+            agent="test",
+            payload={"cycle_id": "cycle-two-leg-roll"},
+        )
+
+        persist_order_instruction_activity(data, journal, receipt)
+
+        events = {
+            record["payload"]["instruction_id"]: record["payload"]
+            for record in journal.read()
+            if record["record_type"] == "order_instruction_event"
+        }
+        self.assertEqual(events["4001"]["instruction"]["action"], "BUY_TO_CLOSE")
+        self.assertEqual(events["4001"]["instruction"]["limit_price"], 8.20)
+        self.assertTrue(events["4001"]["verified_present"])
+        self.assertEqual(events["4002"]["instruction"]["action"], "SELL_TO_OPEN")
+        self.assertEqual(events["4002"]["instruction"]["limit_price"], 9.10)
+        self.assertTrue(events["4002"]["verified_present"])
+
+    def test_a_get_row_without_its_own_request_still_falls_back(self):
+        """A row that is not a create (or carries no request of its own)
+        keeps the prior behaviour: the cycle-wide decision.instruction."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="two-leg-roll-get-"))
+        journal = AuditJournal(directory / "journal.jsonl")
+        data = {
+            "as_of": "2026-10-26T14:05:00Z",
+            "decision": {
+                "status": "recommended",
+                "instruction": {"action": "ROLL", "symbol": "QKVQ"},
+                "ibkr_instruction_id": "4002",
+            },
+            "order_instructions": [{"id": "4002"}],
+            "order_instruction_activity": [{
+                "operation": "get", "tool": "IBKR",
+                "result": {"order_instructions": [{"id": "4002"}]},
+            }],
+        }
+        receipt = {"cycle_id": "cycle-roll-get-only"}
+        journal.append(
+            record_id="cycle-receipt:cycle-roll-get-only",
+            record_type="cycle_receipt",
+            agent="test",
+            payload={"cycle_id": "cycle-roll-get-only"},
+        )
+
+        persist_order_instruction_activity(data, journal, receipt)
+
+        payload = next(
+            record["payload"]
+            for record in journal.read()
+            if record["record_type"] == "order_instruction_event"
+        )
+        self.assertEqual(payload["instruction"]["action"], "ROLL")
+
+
+def _strict_core_defect_input():
+    """A refusing input: an invalid decision status is strict core, while a
+    missing research list is best-effort since 2026-10-14."""
+    value = sample_input()
+    value["decision"]["status"] = "maybe"
+    return value
+
+
 class HistoricalRefusalFeedbackTests(unittest.TestCase):
+    def test_feedback_refresh_preserves_failed_execution_and_blockers(self):
+        with tempfile.TemporaryDirectory(prefix="refusal-refresh-") as tmp:
+            root = pathlib.Path(tmp)
+            inputs = root / "host_input"
+            inputs.mkdir()
+            (inputs / "bad.json").write_text(
+                json.dumps(_strict_core_defect_input()), encoding="utf-8",
+            )
+            journal_path = root / "journal.jsonl"
+            args = ["--input-dir", str(inputs), "--journal", str(journal_path)]
+            self.assertEqual(main(args), 1)
+            feedback_path = inputs / "FEEDBACK.json"
+            before = load_read_model(feedback_path)
+            prior_records = AuditJournal(journal_path).read()
+
+            self.assertEqual(main([*args, "--refresh-feedback-only"]), 0)
+            refreshed = load_read_model(feedback_path)
+            for key in (
+                "last_pass", "accepted", "incomplete_executions", "refused",
+                "refusal_patterns", "older_refusals_not_shown",
+                "execution_blockers", "last_execution_at",
+            ):
+                self.assertEqual(refreshed[key], before[key], key)
+            self.assertEqual(
+                refreshed["execution_blockers"]["recent"][0]["input"],
+                "bad.json",
+            )
+            self.assertEqual(refreshed["execution_blockers"]["count"], 1)
+            self.assertEqual(AuditJournal(journal_path).read(), prior_records)
+            serialized = feedback_path.read_bytes()
+            self.assertEqual(main([*args, "--refresh-feedback-only"]), 0)
+            self.assertEqual(feedback_path.read_bytes(), serialized)
+
+            self.assertEqual(main(args), 0)
+            known = load_read_model(feedback_path)
+            self.assertEqual(known["refused"], [])
+            self.assertEqual(known["last_pass"]["refused"], 0)
+            self.assertEqual(known["execution_blockers"]["count"], 1)
+            self.assertEqual(
+                known["execution_blockers"]["recent"][0]["input"], "bad.json",
+            )
+
     def test_mixed_then_all_known_passes_report_only_current_failures(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="known-refusal-"))
         inputs = directory / "host_input"
@@ -1892,11 +2696,12 @@ class HistoricalRefusalFeedbackTests(unittest.TestCase):
         old_path = inputs / "old.json"
         new_path = inputs / "new.json"
         old_path.write_text(
-            json.dumps(sample_input(research=[])), encoding="utf-8")
+            json.dumps(_strict_core_defect_input()), encoding="utf-8")
         new_path.write_text(
-            json.dumps(sample_input(research=[])), encoding="utf-8")
+            json.dumps(_strict_core_defect_input()), encoding="utf-8")
         old_reason = (
-            "ValueError: invalid_host_input:old.json:missing_research"
+            "ValueError: invalid_host_input:old.json:"
+            "decision_status_not_allowed:maybe"
         )
         self.assertTrue(record_refusal(journal, old_path, old_reason))
 
@@ -1904,8 +2709,8 @@ class HistoricalRefusalFeedbackTests(unittest.TestCase):
             main(["--input-dir", str(inputs), "--journal", str(journal_path)]),
             1,
         )
-        first = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        first = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(first["last_pass"]["refused"], 1)
         self.assertEqual(
             [row["input"] for row in first["refused"]],
@@ -1926,8 +2731,8 @@ class HistoricalRefusalFeedbackTests(unittest.TestCase):
             main(["--input-dir", str(inputs), "--journal", str(journal_path)]),
             0,
         )
-        second = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        second = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(second["last_pass"]["refused"], 0)
         self.assertEqual(second["refused"], [])
         self.assertIsNone(second["expected_input_shape"])
@@ -2031,7 +2836,7 @@ class RewrittenInputIsRefusedTests(unittest.TestCase):
         self.assertEqual(after[-1]["record_type"], "worker_research_projection")
         self.assertEqual(after[-1]["payload"]["adoption_required_record_ids"], [])
         self.assertEqual(
-            json.loads((self.inputs / "FEEDBACK.json").read_text())[
+            load_read_model((self.inputs / "FEEDBACK.json"))[
                 "research_inbox"
             ]["projection_id"],
             after[-1]["record_id"],
@@ -2063,7 +2868,14 @@ class ExecutionStateIsDerivedTests(unittest.TestCase):
         self.inputs = self.dir / "host_input"
         self.inputs.mkdir()
         self.journal_path = self.dir / "journal.jsonl"
-        shutil.copy(sorted(pathlib.Path("audit").glob("*.jsonl"))[-1], self.journal_path)
+        records = AuditJournal(
+            pathlib.Path("audit") / "host-cycle.jsonl",
+            audit_dir=pathlib.Path("audit"),
+        ).read()
+        self.journal_path.write_text(
+            "".join(json.dumps(record) + "\n" for record in records),
+            encoding="utf-8",
+        )
 
     def write(self, name, data):
         (self.inputs / name).write_text(json.dumps(data), encoding="utf-8")
@@ -2285,7 +3097,7 @@ class OrderInstructionStateMustBeObservedTests(unittest.TestCase):
 
     def test_standing_instructions_are_accepted(self):
         data = sample_input(order_instructions=[
-            {"id": "ibkr-1", "symbol": "MSFT", "action": "SELL",
+            {"id": "ibkr-1", "symbol": "QZXX", "action": "SELL",
              "quantity": 10, "limit_price": 100.0}])
         self.assertEqual(validate_input(data, "t.json"), [])
 
@@ -2313,7 +3125,7 @@ class RecommendedInstructionMustBeStagedTests(unittest.TestCase):
         data = full_cycle_input() if full_cycle else sample_input()
         instruction = {
             "action": "SELL",
-            "symbol": "MSFT",
+            "symbol": "QZXX",
             "quantity": 1,
             "order_type": "LIMIT",
             "limit_price": 500.0,
@@ -2335,7 +3147,7 @@ class RecommendedInstructionMustBeStagedTests(unittest.TestCase):
         }
         data["order_instructions"] = [{
             "id": "ibkr-1",
-            "symbol": "MSFT",
+            "symbol": "QZXX",
             "action": "SELL",
             "quantity": 1,
         }]
@@ -2446,7 +3258,7 @@ class KnownInstructionRecoveryTests(unittest.TestCase):
         instructions = (
             [{
                 "id": "102",
-                "symbol": "WHR",
+                "symbol": "QZJ",
                 "contract_id_ex": "776900613@SMART",
                 "side": "BUY",
                 "quantity": 6.0,
@@ -2485,13 +3297,13 @@ class KnownInstructionRecoveryTests(unittest.TestCase):
                     "limit_price": source_instruction["limit_price"],
                     "time_in_force": "DAY",
                     "rationale_one_line": (
-                        "Reduce the bounded WHR assignment exposure."
+                        "Reduce the bounded QZJ assignment exposure."
                     ),
                     "review_condition": (
-                        "Review current WHR evidence before transmission."
+                        "Review current QZJ evidence before transmission."
                     ),
                     "rollback_condition": (
-                        "Do not transmit if the WHR thesis improves."
+                        "Do not transmit if the QZJ thesis improves."
                     ),
                 }
                 if status == "present"
@@ -2794,8 +3606,8 @@ class ToolInventoryRunsThroughTheRealCycleTests(unittest.TestCase):
             len(inventory["payload"]["changes"]["added_actions"]),
             len(self.report()["connectors"][0]["actions"]),
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(
             feedback["tool_inventory"]["observed_at"],
             "2026-09-16T22:34:48Z",
@@ -2885,6 +3697,74 @@ class ToolProvenanceRunsThroughTheRealCycleTests(unittest.TestCase):
             "tool_provenance_invalid:0:0:"
             "web_source_0_reconstruction_status",
         ])
+
+    def test_partial_cycle_blocks_other_consequential_state_changes(self):
+        cases = [
+            (
+                {"tool_probations": [{"probation_id": "p1"}]},
+                "partial_cycle_tool_probation_forbidden",
+            ),
+            (
+                {"order_instruction_activity": [{"operation": "create"}]},
+                "partial_cycle_instruction_mutation_forbidden:0",
+            ),
+            (
+                {"order_instruction_activity": [{"operation": "delete"}]},
+                "partial_cycle_instruction_mutation_forbidden:0",
+            ),
+            (
+                {"instruction_lifecycle_updates": [{"to_state": "approved"}]},
+                "partial_cycle_instruction_lifecycle_forbidden:0",
+            ),
+            (
+                {"instruction_lifecycle_updates": [{"to_state": "submitted"}]},
+                "partial_cycle_instruction_lifecycle_forbidden:0",
+            ),
+            (
+                {"instruction_lifecycle_updates": [{"to_state": "executed"}]},
+                "partial_cycle_instruction_lifecycle_forbidden:0",
+            ),
+            (
+                {"instruction_lifecycle_updates": [{"to_state": "deleted"}]},
+                "partial_cycle_instruction_lifecycle_forbidden:0",
+            ),
+            (
+                {"instruction_lifecycle_updates": [{"to_state": "instruction_created"}]},
+                "partial_cycle_instruction_lifecycle_forbidden:0",
+            ),
+            (
+                {"instruction_expiry_decisions": [{"decision": "delete"}]},
+                "partial_cycle_instruction_expiry_mutation_forbidden:0",
+            ),
+            (
+                {"instruction_expiry_decisions": [{"decision": "recreate"}]},
+                "partial_cycle_instruction_expiry_mutation_forbidden:0",
+            ),
+        ]
+        for overrides, expected in cases:
+            data = v4_post_effective_full_cycle(**overrides)
+            blocking, advisory = partition_validation_errors(data, [
+                "evidence_call_invalid:0:provenance:capture_missing",
+            ])
+            self.assertEqual(advisory, [
+                "evidence_call_invalid:0:provenance:capture_missing",
+            ])
+            self.assertIn(expected, blocking)
+
+    def test_provenance_safety_and_reference_errors_remain_blocking(self):
+        hard_errors = [
+            "evidence_call_invalid:0:provenance:provenance_missing",
+            "evidence_call_invalid:0:provenance:observed_at_missing",
+            "evidence_call_invalid:0:provenance:observed_at_timezone_required",
+            "evidence_call_invalid:0:provenance:source_refs_not_list",
+            "evidence_call_invalid:0:provenance:web_source_0_url_credentials",
+            "evidence_call_invalid:0:provenance:web_source_0_url_sensitive_query",
+            "evidence_call_invalid:0:provenance:web_source_0_duplicate",
+        ]
+        data = v4_post_effective_full_cycle()
+        blocking, advisory = partition_validation_errors(data, hard_errors)
+        self.assertEqual(blocking, sorted(hard_errors))
+        self.assertEqual(advisory, [])
 
     def test_partial_cycle_cannot_settle_forecast(self):
         data = v4_post_effective_full_cycle(
@@ -2983,8 +3863,8 @@ class ToolProvenanceRunsThroughTheRealCycleTests(unittest.TestCase):
             [{"kind": "response_id", "value": "ibkr-response-1"}],
         )
         self.assertNotIn("result", provenance["payload"]["calls"][0])
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["tool_provenance"]["call_count"], 1)
         self.assertEqual(
             feedback["tool_provenance"]["connector_response_count"],
@@ -3169,8 +4049,8 @@ class MarketSessionsRunThroughTheRealCycleTests(unittest.TestCase):
         self.assertTrue(
             live_proofs(
                 AuditJournal(journal_path).read())["market_session_awareness"])
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["market_sessions"]["overlap"], "eu_only")
 
     def test_legacy_input_does_not_persist_unvalidated_session_state(self):
@@ -3209,7 +4089,7 @@ class FeedbackCompoundsOnlyAcceptedCyclesTests(unittest.TestCase):
                 "net_liquidation_value": nlv,
                 "cash": 10.0,
                 "positions": [{
-                    "symbol": "MSFT",
+                    "symbol": "QZXX",
                     "market_value": 500.0,
                     "market_price": 500.0,
                 }],
@@ -3224,6 +4104,140 @@ class FeedbackCompoundsOnlyAcceptedCyclesTests(unittest.TestCase):
                 "tool_calls": [{"tool": tool, "result": {"ok": True}}],
             }],
         )
+
+    def accepted_profile(self, **over):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="projection-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        inputs = directory / "host_input"
+        inputs.mkdir()
+        data = self.cycle(
+            "cycle-accepted-1",
+            "2026-09-16T14:00:00Z",
+            "hedging",
+            "Longbridge",
+            "Accepted question?",
+            nlv=1000.0,
+        )
+        data.update(over)
+        (inputs / "a-accepted.json").write_text(
+            json.dumps(data), encoding="utf-8")
+        return inputs, directory / "journal.jsonl"
+
+    def test_non_list_families_to_explore_keeps_feedback_and_next_run(self):
+        """Round 5 L32 end to end: an accepted input with
+        families_to_explore true used to abort both passes."""
+        inputs, journal_path = self.accepted_profile(families_to_explore=True)
+        argv = ["--input-dir", str(inputs), "--journal", str(journal_path)]
+        self.assertEqual(main(argv), 0)
+        self.assertEqual(main([*argv, "--refresh-feedback-only"]), 0)
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
+        self.assertNotIn("projection_errors", feedback)
+        self.assertEqual(
+            feedback["research_candidates"]["requested_families"], [])
+        self.assertTrue((inputs / "NEXT_RUN.json").is_file())
+
+    def test_a_fresh_clone_without_the_read_model_writes_the_same_outputs(self):
+        """R8 (#416): the Azure fallback executor runs in a fresh clone of
+        main, where host_input/FEEDBACK.json is the host's trimmed file and
+        the git-ignored read model is absent. Its pass writes the same
+        trimmed FEEDBACK and the same NEXT_RUN as a checkout that has the
+        read model, because it writes the read model itself first."""
+        from .feedback_diet import is_host_view, read_model_path
+
+        inputs, journal_path = self.accepted_profile()
+        argv = ["--input-dir", str(inputs), "--journal", str(journal_path)]
+        self.assertEqual(main(argv), 0)
+        clone_root = pathlib.Path(tempfile.mkdtemp(prefix="fresh-clone-"))
+        self.addCleanup(shutil.rmtree, clone_root, ignore_errors=True)
+        clone_root = clone_root / "repo"
+        shutil.copytree(inputs.parent, clone_root)
+        clone = clone_root / inputs.name
+        shutil.rmtree(read_model_path(clone / "FEEDBACK.json").parent)
+        self.assertTrue(is_host_view(load_read_model(clone / "FEEDBACK.json")))
+
+        def run(root: pathlib.Path) -> tuple[dict, dict]:
+            base = ["--input-dir", str(root),
+                    "--journal", str(root.parent / journal_path.name),
+                    "--executor-origin", "azure_fallback"]
+            with patch.dict("os.environ", {
+                    "GITHUB_ACTIONS": "false",
+                    "CONTAINER_APP_JOB_EXECUTION_NAME": "fallback-x1"}):
+                self.assertEqual(main(base), 0)
+                self.assertEqual(main([*base, "--refresh-feedback-only"]), 0)
+            volatile = {"generated_at", "last_execution_at",
+                        "feedback_generated_at"}
+            host = json.loads((root / "FEEDBACK.json").read_text("utf-8"))
+            order = json.loads((root / "NEXT_RUN.json").read_text("utf-8"))
+            return ({k: v for k, v in host.items() if k not in volatile},
+                    {k: v for k, v in order.items() if k not in volatile})
+
+        clone_host, clone_order = run(clone)
+        mac_host, mac_order = run(inputs)
+        self.assertTrue(read_model_path(clone / "FEEDBACK.json").is_file())
+        self.assertIn("diet", clone_host)
+        self.assertEqual(clone_host, mac_host)
+        self.assertEqual(clone_order, mac_order)
+        self.assertTrue(clone_order["duties"])
+        self.assertFalse([line for line in clone_order.get("omissions", [])
+                          if "Error" in line])
+
+    def test_a_raising_projection_still_writes_feedback_and_next_run(self):
+        """The incident class: one projection that raises is an unavailable
+        section named in projection_errors, never a missing FEEDBACK."""
+        inputs, journal_path = self.accepted_profile()
+        argv = ["--input-dir", str(inputs), "--journal", str(journal_path)]
+        self.assertEqual(main(argv), 0)
+        for extra in ([], ["--refresh-feedback-only"]):
+            with self.subTest(argv=extra):
+                for name in ("FEEDBACK.json", "NEXT_RUN.json"):
+                    (inputs / name).unlink()
+                stderr = io.StringIO()
+                with patch(
+                    "runtime.strategy_coverage.open_experiments",
+                    side_effect=TypeError("'NoneType' object is not iterable"),
+                ), patch(
+                    "runtime.decision_cards.summarise_with_epoch_cards",
+                    side_effect=AttributeError("no attribute 'get'"),
+                ), patch("sys.stderr", stderr):
+                    self.assertEqual(main([*argv, *extra]), 0)
+                feedback = load_read_model(
+                    (inputs / "FEEDBACK.json"))
+                # The decision ledger reads the cards, so it is unknown too.
+                self.assertEqual(feedback["projection_errors"], [
+                    {"section": "decision_cards", "error": "AttributeError"},
+                    {"section": "decision_ledger",
+                     "error": "DecisionCardsUnavailable"},
+                    {"section": "open_experiments", "error": "TypeError"},
+                ])
+                self.assertEqual(feedback["open_experiments"]["available"],
+                                 False)
+                self.assertEqual(
+                    feedback["decision_cards"]["projection_error"],
+                    "AttributeError",
+                )
+                # Every other section is still computed.
+                self.assertEqual(
+                    feedback["research_candidates"]["requested_families"],
+                    ["hedging"],
+                )
+                next_run = json.loads(
+                    (inputs / "NEXT_RUN.json").read_text(encoding="utf-8"))
+                self.assertIn(
+                    "decision_cards: unavailable this pass (AttributeError); "
+                    "unknown, not empty",
+                    next_run["omissions"],
+                )
+                self.assertIn("PROJECTION FAILED open_experiments: TypeError",
+                              stderr.getvalue())
+                self.assertNotIn("NoneType", stderr.getvalue())
+        # A clean pass drops the errors again.
+        self.assertEqual(main([*argv, "--refresh-feedback-only"]), 0)
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
+        self.assertNotIn("projection_errors", feedback)
+        self.assertIn("open", feedback["open_experiments"])
+        self.assertIn("acceptance_30d", feedback["decision_ledger"])
 
     def test_refused_parseable_cycle_cannot_shape_feedback(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="accepted-feedback-"))
@@ -3266,8 +4280,8 @@ class FeedbackCompoundsOnlyAcceptedCyclesTests(unittest.TestCase):
             main(["--input-dir", str(inputs), "--journal", str(journal_path)]),
             1,
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertNotIn(
             "refused_family",
             feedback["strategy_coverage"]["families_used"],
@@ -3343,8 +4357,8 @@ class FeedbackCompoundsOnlyAcceptedCyclesTests(unittest.TestCase):
             0,
         )
 
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(
             feedback["recent_reasoning"]["cycles"][-1]["cycle_id"],
             "cycle-newer",
@@ -3497,7 +4511,7 @@ class RecoverableCycleFinalizationTests(unittest.TestCase):
             encoding="utf-8",
         )
         run_one(self.input_path, AuditJournal(self.journal_path))
-        records = self.records()
+        records = copy.deepcopy(self.records())
         receipt = next(
             row for row in records
             if row["record_type"] == "cycle_receipt"
@@ -3718,8 +4732,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             "research_memory",
             {record["record_type"] for record in records},
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["active_memory"]["count"], 1)
         self.assertEqual(feedback["research_memory"]["count"], 1)
 
@@ -3850,8 +4864,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             "research_memory",
             {record["record_type"] for record in records},
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertFalse(feedback["memory_distillation"]["admitted"])
         self.assertFalse(
             feedback["memory_distillation"]["research_admitted"])
@@ -3894,8 +4908,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             0,
         )
 
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["active_memory"]["count"], 1)
         self.assertEqual(
             feedback["active_memory"]["items"][0]["claim"],
@@ -3945,8 +4959,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             main(["--input-dir", str(inputs), "--journal", str(journal_path)]),
             0,
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["research_memory"]["count"], 0)
         self.assertEqual(
             feedback["research_memory"]["retired_ids"],
@@ -3981,8 +4995,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             main(["--input-dir", str(inputs), "--journal", str(journal_path)]),
             0,
         )
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertEqual(feedback["research_memory"]["count"], 1)
         self.assertEqual(
             feedback["research_memory"]["items"][0]["claim"],
@@ -4067,8 +5081,8 @@ class MemoryDistillationRunsThroughTheRealCycleTests(unittest.TestCase):
             0,
         )
 
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertIn(
             "distillation_id_reused:d1",
             feedback["memory_distillation"]["errors"],
@@ -4095,7 +5109,7 @@ class MechanicalComponentsRunThroughTheRealCycleTests(unittest.TestCase):
                     "excess_liquidity": 400000.0,
                 },
                 "positions": [{
-                    "underlying": "MSFT",
+                    "underlying": "QZXX",
                     "currency": "USD",
                     "contracts": 1,
                     "strike": 400.0,
@@ -4126,7 +5140,7 @@ class MechanicalComponentsRunThroughTheRealCycleTests(unittest.TestCase):
                 "expression": {
                     "candidate_id": "expression-1",
                     "asset_class": "option",
-                    "symbol": "MSFT",
+                    "symbol": "QZXX",
                     "expression_type": "call",
                     "direction": "short",
                     "expiry": "2027-01-15",
@@ -4144,7 +5158,7 @@ class MechanicalComponentsRunThroughTheRealCycleTests(unittest.TestCase):
             }],
             covered_call_candidates=[{
                 "position": {
-                    "underlying": "MSFT",
+                    "underlying": "QZXX",
                     "shares": 100,
                     "spot": 490.0,
                 },
@@ -4163,7 +5177,7 @@ class MechanicalComponentsRunThroughTheRealCycleTests(unittest.TestCase):
                     "1D": [{
                         "trade_id": "t1",
                         "trade_time": "2026-09-16T10:00:00Z",
-                        "symbol": "MSFT",
+                        "symbol": "QZXX",
                         "quantity": 1,
                         "price": 490.0,
                     }],
@@ -4274,7 +5288,118 @@ class MechanicalComponentsRunThroughTheRealCycleTests(unittest.TestCase):
             json.dumps(self.mechanical_input()), encoding="utf-8")
         main(["--input-dir", str(inputs), "--journal", str(journal_path)])
 
-        feedback = json.loads(
-            (inputs / "FEEDBACK.json").read_text(encoding="utf-8"))
+        feedback = load_read_model(
+            (inputs / "FEEDBACK.json"))
         self.assertTrue(
             feedback["mechanical_analysis"]["expressions"][0]["ready"])
+
+
+class HostCycleJournalSelectionTests(unittest.TestCase):
+    def test_main_uses_fixed_host_cycle_journal_across_segments(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="host-cycle-scope-"))
+        inputs = directory / "host_input"
+        inputs.mkdir()
+        audit_dir = directory / "audit"
+        audit_dir.mkdir()
+
+        root = AuditJournal(audit_dir / "zzz-old.jsonl", audit_dir=audit_dir)
+        root.append(
+            record_id="seed-root",
+            record_type="finding",
+            agent="test",
+            payload={"segment": "old"},
+        )
+        child = AuditJournal(audit_dir / "aaa-new.jsonl", audit_dir=audit_dir)
+        child.append(
+            record_id="seed-child",
+            record_type="finding",
+            agent="test",
+            payload={"segment": "new"},
+        )
+
+        (inputs / "cycle.json").write_text(
+            json.dumps(sample_input()), encoding="utf-8")
+
+        with patch("runtime.run_host_cycle.JOURNAL_DIR", audit_dir), patch(
+            "runtime.integrity.AUDIT_DIR", audit_dir,
+        ), patch(
+            "runtime.run_host_cycle.load_journal_records",
+            side_effect=lambda: AuditJournal(
+                audit_dir / "host-cycle.jsonl",
+                audit_dir=audit_dir,
+            ).read(),
+        ), patch(
+            "runtime.run_host_cycle.sync_rejection_ledger",
+            return_value=0,
+        ):
+            self.assertEqual(main(["--input-dir", str(inputs)]), 0)
+
+        scoped = AuditJournal(
+            audit_dir / "host-cycle.jsonl",
+            audit_dir=audit_dir,
+        ).read()
+        self.assertEqual(
+            [record["record_id"] for record in scoped[:2]],
+            ["seed-root", "seed-child"],
+        )
+        self.assertTrue(any(
+            record["record_type"] == "cycle_receipt"
+            for record in scoped
+        ))
+        self.assertFalse(any(
+            record["record_type"] == "cycle_receipt"
+            for record in AuditJournal(audit_dir / "zzz-old.jsonl").read()
+        ))
+
+    def test_explicit_standalone_journal_does_not_scope_to_audit_dir(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="host-cycle-standalone-"))
+        inputs = directory / "host_input"
+        inputs.mkdir()
+        scoped_audit = directory / "audit"
+        scoped_audit.mkdir()
+        clean_integrity_audit = directory / "integrity-audit"
+        clean_integrity_audit.mkdir()
+
+        seeded = AuditJournal(scoped_audit / "tampered.jsonl")
+        seeded.append(
+            record_id="tampered-root",
+            record_type="finding",
+            agent="test",
+            payload={"value": 1},
+        )
+        tampered = json.loads(
+            (scoped_audit / "tampered.jsonl").read_text(encoding="utf-8").strip()
+        )
+        tampered["payload"]["value"] = 2
+        (scoped_audit / "tampered.jsonl").write_text(
+            json.dumps(tampered) + "\n",
+            encoding="utf-8",
+        )
+
+        (inputs / "cycle.json").write_text(
+            json.dumps(sample_input()), encoding="utf-8")
+        standalone_journal = directory / "standalone.jsonl"
+
+        with patch("runtime.run_host_cycle.JOURNAL_DIR", scoped_audit), patch(
+            "runtime.integrity.AUDIT_DIR", clean_integrity_audit,
+        ), patch(
+            "runtime.run_host_cycle.sync_rejection_ledger",
+            return_value=0,
+        ):
+            self.assertEqual(
+                main([
+                    "--input-dir", str(inputs),
+                    "--journal", str(standalone_journal),
+                ]),
+                0,
+            )
+
+        records = AuditJournal(standalone_journal).read()
+        self.assertTrue(any(
+            record["record_type"] == "cycle_receipt"
+            for record in records
+        ))
+        self.assertFalse(any(
+            record["record_type"] == "cycle_receipt"
+            for record in AuditJournal(scoped_audit / "tampered.jsonl").read()
+        ))

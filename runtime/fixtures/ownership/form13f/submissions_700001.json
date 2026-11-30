@@ -1,0 +1,34 @@
+{
+ "cik": "700001",
+ "name": "EXAMPLE LONG HORIZON CAPITAL LLC",
+ "_fixture_note": "Synthetic manager; trimmed to the fields the job reads.",
+ "filings": {
+  "recent": {
+   "accessionNumber": [
+    "0000700001-26-000009",
+    "0000700001-26-000008",
+    "0000700001-26-000004"
+   ],
+   "filingDate": [
+    "2026-09-02",
+    "2026-08-14",
+    "2026-05-15"
+   ],
+   "reportDate": [
+    "",
+    "2026-06-30",
+    "2026-03-31"
+   ],
+   "form": [
+    "SC 13G/A",
+    "13F-HR",
+    "13F-HR"
+   ],
+   "primaryDocument": [
+    "xslSC13G/primary_doc.xml",
+    "xslForm13F_X02/primary_doc.xml",
+    "xslForm13F_X02/primary_doc.xml"
+   ]
+  }
+ }
+}

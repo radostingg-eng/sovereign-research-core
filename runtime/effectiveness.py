@@ -127,11 +127,16 @@ def evaluate_decision(*, decision: Mapping[str, Any], outcome: Mapping[str, Any]
         if not alt.get("candidate_id"):
             errors.append("alternative_missing_candidate_id")
             continue
-        if alt.get("as_of") and decision.get("as_of"):
+        if decision.get("as_of"):
+            if not alt.get("as_of"):
+                errors.append(f"alternative_as_of_required:{alt['candidate_id']}")
+                continue
             if _parse_ts(str(alt["as_of"])) > _parse_ts(str(decision["as_of"])):
                 errors.append(f"alternative_future_candidate:{alt['candidate_id']}")
                 continue
-        if not isinstance(alt.get("realized_value"), (int, float)):
+        alt_value = alt.get("realized_value")
+        if (not isinstance(alt_value, (int, float))
+                or isinstance(alt_value, bool)):
             errors.append(f"alternative_missing_realized_value:{alt['candidate_id']}")
             continue
         feasible.append(alt)
@@ -140,9 +145,12 @@ def evaluate_decision(*, decision: Mapping[str, Any], outcome: Mapping[str, Any]
     realized_risk = outcome.get("experienced_risk")
     benchmark_return = outcome.get("benchmark_return")
     opportunity_regret = None
-    if isinstance(outcome.get("realized_value"), (int, float)) and feasible:
+    outcome_value = outcome.get("realized_value")
+    if (isinstance(outcome_value, (int, float))
+            and not isinstance(outcome_value, bool)
+            and feasible):
         best_alt = max(float(x["realized_value"]) for x in feasible)
-        opportunity_regret = best_alt - float(outcome["realized_value"])
+        opportunity_regret = best_alt - float(outcome_value)
 
     # Process score is descriptive, not an investment score. Each supplied
     # trace row may set process_ok to 0/1 after the LLM has judged the row.
@@ -200,8 +208,18 @@ class CalibrationSummary:
 
 def calibration_ledger(observations: Iterable[Mapping[str, Any]], *, min_samples: int = 100,
                        bins: int = 10) -> CalibrationSummary:
-    rows = [x for x in observations if isinstance(x.get("probability"), (int, float)) and isinstance(x.get("outcome"), (int, float))]
-    valid = [x for x in rows if 0 <= float(x["probability"]) <= 1 and float(x["outcome"]) in (0, 1)]
+    rows = [
+        x for x in observations
+        if isinstance(x.get("probability"), (int, float))
+        and not isinstance(x.get("probability"), bool)
+        and isinstance(x.get("outcome"), (int, float))
+        and not isinstance(x.get("outcome"), bool)
+    ]
+    valid = [
+        x for x in rows
+        if 0 <= float(x["probability"]) <= 1
+        and float(x["outcome"]) in (0, 1)
+    ]
     if not valid:
         return CalibrationSummary(0, None, None, None, (), "insufficient_data")
     brier = sum((float(x["probability"]) - float(x["outcome"])) ** 2 for x in valid) / len(valid)

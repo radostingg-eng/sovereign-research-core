@@ -9,6 +9,7 @@ records or ex-ante evidence.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 
 import hashlib
 import math
@@ -160,6 +161,7 @@ class MutationEvaluation:
     # the proposal being promoted, so an evaluation that did not come from
     # evaluate_mutation cannot authorize a promotion.
     proposal_digest: str = ""
+    cost_metrics: Mapping[str, float] = dataclasses.field(default_factory=dict)
 
 
 def proposal_digest(proposal: MutationProposal) -> str:
@@ -536,6 +538,123 @@ def persist_mutation_proposal(
     return created
 
 
+def build_improvement_queue(
+    failures: Sequence[Mapping[str, Any]],
+    proposals: Sequence[Mapping[str, Any]] = (),
+    *,
+    limit: int = 16,
+) -> dict[str, Any]:
+    """Project recurring failure fingerprints into a bounded host work queue.
+
+    This is a projection only. It never chooses or applies a patch. A recurring
+    fingerprint is actionable when it has at least two distinct failure
+    occurrences; any linked mutation proposal is surfaced by failure ID.
+    """
+    if limit <= 0:
+        raise ValueError("improvement_queue_invalid_limit")
+
+    groups: dict[str, dict[str, Any]] = {}
+    for index, occurrence in enumerate(failures):
+        payload = (
+            occurrence.get("payload")
+            if isinstance(occurrence.get("payload"), Mapping)
+            else occurrence
+        )
+        if not isinstance(payload, Mapping):
+            continue
+        stage = str(payload.get("stage", "")).strip()
+        failure_class = str(payload.get("failure_class", "")).strip()
+        symptom = str(payload.get("symptom", "")).strip()
+        if not (stage and failure_class and symptom):
+            continue
+        fingerprint = str(payload.get("fingerprint", "")).strip()
+        if not fingerprint:
+            fingerprint = failure_fingerprint(
+                stage=stage,
+                failure_class=failure_class,
+                symptom=symptom,
+            )
+        occurrence_id = str(
+            occurrence.get("record_id")
+            or payload.get("failure_id")
+            or payload.get("occurrence_id")
+            or f"occurrence:{index}"
+        ).strip()
+        if not occurrence_id:
+            continue
+        group = groups.setdefault(
+            fingerprint,
+            {
+                "fingerprint": fingerprint,
+                "stage": stage,
+                "failure_class": failure_class,
+                "symptom": symptom,
+                "failure_ids": set(),
+                "occurrence_ids": set(),
+            },
+        )
+        group["failure_ids"].add(str(payload.get("failure_id") or occurrence_id))
+        group["occurrence_ids"].add(occurrence_id)
+
+    proposal_links: dict[str, set[str]] = {}
+    for proposal in proposals:
+        payload = (
+            proposal.get("payload")
+            if isinstance(proposal.get("payload"), Mapping)
+            else proposal
+        )
+        if not isinstance(payload, Mapping):
+            continue
+        proposal_id = str(
+            proposal.get("record_id")
+            or payload.get("mutation_id")
+            or ""
+        ).strip()
+        if not proposal_id:
+            continue
+        failure_ids = {
+            str(value).strip()
+            for value in (payload.get("failure_ids") or ())
+            if str(value).strip()
+        }
+        for fingerprint, group in groups.items():
+            if failure_ids.intersection(group["failure_ids"]):
+                proposal_links.setdefault(fingerprint, set()).add(proposal_id)
+
+    items = []
+    for fingerprint, group in groups.items():
+        occurrences = len(group["occurrence_ids"])
+        if occurrences < 2:
+            continue
+        linked = sorted(proposal_links.get(fingerprint, set()))
+        items.append({
+            "fingerprint": fingerprint,
+            "stage": group["stage"],
+            "failure_class": group["failure_class"],
+            "symptom": group["symptom"],
+            "occurrences": occurrences,
+            "failure_ids": sorted(group["failure_ids"]),
+            "linked_proposal_ids": linked,
+            "proposal_status": "linked" if linked else "proposal_required",
+        })
+
+    items.sort(
+        key=lambda row: (-row["occurrences"], row["fingerprint"])
+    )
+    visible = items[:limit]
+    return {
+        "count": len(items),
+        "items": visible,
+        "not_shown": max(0, len(items) - len(visible)),
+        "recurring_only": True,
+        "what_this_means": (
+            "Recurring failures are queued by stable fingerprint. The queue "
+            "does not diagnose or apply a fix; the host must author a causal "
+            "mutation proposal, or use the linked proposal when one exists."
+        ),
+    }
+
+
 def mutation_proposal_summary(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -565,11 +684,13 @@ def mutation_proposal_summary(
         )
         for status in sorted(MUTATION_PROPOSAL_STATUSES)
     }
+    queue = build_improvement_queue(records, proposals)
     return {
         "count": len(proposals),
         "counts_by_status": counts,
         "items": items,
         "not_shown": max(0, len(proposals) - len(items)),
+        "recurring_failure_queue": queue,
         "what_this_means": (
             "These are durable mutation proposals, not promotion records. "
             "proposed_not_evaluated means candidate execution was not enabled. "
@@ -721,7 +842,11 @@ def evaluate_mutation(
         return dataclasses.replace(
             verdict, status="testing",
             reason="measurement_evidence_required:no_measurement_suite")
-    return verdict
+    from .measurement import measured_cost_summary
+    return dataclasses.replace(
+        verdict,
+        cost_metrics=dict(measured_cost_summary(measurement_suite).get("metrics") or {}),
+    )
 
 
 def _evaluate_mutation(
@@ -801,9 +926,12 @@ def _evaluate_mutation(
             return MutationEvaluation(proposal.mutation_id, "rejected", sample_size, primary_delta,
                                       dict(counter_metric_deltas), dict(counter_metric_directions), True,
                                       True, False, f"counter_metric_regressed:{metric}")
-    return MutationEvaluation(proposal.mutation_id, "eligible", sample_size, primary_delta,
-                              dict(counter_metric_deltas), dict(counter_metric_directions), True,
-                              True, False, "evidence_gate_passed")
+    return MutationEvaluation(
+        proposal.mutation_id, "eligible", sample_size, primary_delta,
+        dict(counter_metric_deltas), dict(counter_metric_directions), True,
+        True, False, "evidence_gate_passed", proposal_digest(proposal),
+        {},
+    )
 
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -888,6 +1016,7 @@ def promote_mutation(
         raise ValueError(f"candidate_sha_equals_parent:{child_sha}")
 
     current = dict(state.get("self_improvement", {}))
+    promotion_at = datetime.now(timezone.utc).isoformat()
     # deepcopy: entries are retired below, and a shallow list copy shares
     # the dicts with the caller's state.
     history = [deepcopy(entry) for entry in current.get("mutations", [])]
@@ -899,6 +1028,7 @@ def promote_mutation(
         "parent_version": proposal.parent_version,
         "production_parent_sha": parent_sha,
         "candidate_sha": child_sha,
+        "promoted_at": promotion_at,
         "evaluation": {
             "mutation_id": evaluation.mutation_id,
             "status": evaluation.status,
@@ -910,15 +1040,123 @@ def promote_mutation(
             "sandbox_passed": evaluation.sandbox_passed,
             "rollback_triggered": evaluation.rollback_triggered,
             "reason": evaluation.reason,
+            "cost_metrics": dict(evaluation.cost_metrics),
         },
     }
     for old in history:
         old["state"] = "retired"
+        if not old.get("retired_at"):
+            old["retired_at"] = promotion_at
     history.append(entry)
     current.update({"version": version, "mutations": history, "active_mutation_id": proposal.mutation_id})
     result = deepcopy(dict(state))
     result["self_improvement"] = current
     return result
+
+
+def attribute_mutation_cycles(
+    state: Mapping[str, Any],
+    cycle_receipts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Attribute cycles to the mutation that was active when they started.
+
+    A cycle is affected only when its start timestamp falls inside the
+    mutation's promoted-to-retired/rolled-back interval. Pre-promotion cycles
+    and cycles starting after retirement are not attributed to that mutation.
+    This avoids hindsight attribution when a mutation lands while a cycle is
+    already running.
+    """
+    history = (
+        state.get("self_improvement", {}).get("mutations", [])
+        if isinstance(state.get("self_improvement"), Mapping)
+        else []
+    )
+    if not isinstance(history, Sequence):
+        return {"mutations": [], "unattributed_cycles": []}
+
+    parsed_receipts = []
+    for receipt in cycle_receipts:
+        cycle_id = str(receipt.get("cycle_id", "")).strip()
+        started_at = str(receipt.get("started_at", "")).strip()
+        if not cycle_id or not started_at:
+            continue
+        try:
+            started = datetime.fromisoformat(
+                started_at.replace("Z", "+00:00")
+            )
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        parsed_receipts.append((started, cycle_id))
+
+    assignments: dict[str, list[str]] = {}
+    for mutation in history:
+        if not isinstance(mutation, Mapping):
+            continue
+        mutation_id = str(mutation.get("mutation_id", "")).strip()
+        promoted_at = str(mutation.get("promoted_at", "")).strip()
+        if not mutation_id or not promoted_at:
+            continue
+        try:
+            promoted = datetime.fromisoformat(
+                promoted_at.replace("Z", "+00:00")
+            )
+            if promoted.tzinfo is None:
+                promoted = promoted.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        retired_at = str(
+            mutation.get("retired_at")
+            or mutation.get("rollback_at")
+            or ""
+        ).strip()
+        retired = None
+        if retired_at:
+            try:
+                retired = datetime.fromisoformat(
+                    retired_at.replace("Z", "+00:00")
+                )
+                if retired.tzinfo is None:
+                    retired = retired.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                retired = None
+        affected = [
+            cycle_id for started, cycle_id in parsed_receipts
+            if started >= promoted
+            and (retired is None or started < retired)
+        ]
+        assignments[mutation_id] = affected
+
+    assigned_ids = {
+        cycle_id
+        for cycle_ids in assignments.values()
+        for cycle_id in cycle_ids
+    }
+    return {
+        "mutations": [
+            {
+                "mutation_id": mutation.get("mutation_id"),
+                "version": mutation.get("version"),
+                "promoted_at": mutation.get("promoted_at"),
+                "retired_at": (
+                    mutation.get("retired_at")
+                    or mutation.get("rollback_at")
+                ),
+                "affected_cycle_ids": assignments.get(
+                    str(mutation.get("mutation_id", "")), []
+                ),
+            }
+            for mutation in history
+            if isinstance(mutation, Mapping)
+            and str(mutation.get("mutation_id", "")).strip()
+            in assignments
+        ],
+        "unattributed_cycles": [
+            cycle_id for _started, cycle_id in parsed_receipts
+            if cycle_id not in assigned_ids
+        ],
+    }
 
 
 def rollback_mutation(state: Mapping[str, Any], *, reason: str, restore_version: str | None = None) -> dict[str, Any]:
@@ -933,6 +1171,7 @@ def rollback_mutation(state: Mapping[str, Any], *, reason: str, restore_version:
     result = deepcopy(dict(state))
     current = dict(result.get("self_improvement", {}))
     history = [deepcopy(entry) for entry in current.get("mutations", [])]
+    rollback_at = datetime.now(timezone.utc).isoformat()
     active = current.get("active_mutation_id")
     if active:
         for item in history:
@@ -940,6 +1179,8 @@ def rollback_mutation(state: Mapping[str, Any], *, reason: str, restore_version:
                 item["state"] = "rolled_back"
                 item["rollback_reason"] = reason
                 item["restore_version"] = restore_version
+                item["rollback_at"] = rollback_at
+                item["retired_at"] = rollback_at
         current["active_mutation_id"] = None
         current["last_rollback_reason"] = reason
         current["restore_version"] = restore_version

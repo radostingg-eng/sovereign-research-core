@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//FixtureQxyz//DTD PLIST 1.0//EN"
+  "http://www.fixtureqxyz.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -16,6 +16,8 @@
 
   <key>EnvironmentVariables</key>
   <dict>
+    <key>SOVEREIGN_AZURE_CONFIG_DIR</key>
+    <string>REPLACE_WITH_AZURE_CONFIG_DIR</string>
     <key>PYTHON_BIN</key>
     <string>REPLACE_WITH_PYTHON</string>
     <key>SOVEREIGN_AZURE_CLI_BIN</key>
@@ -32,6 +34,10 @@
     <string>REPLACE_WITH_TARGET_OFFSET</string>
     <key>SOVEREIGN_AZURE_ROLE</key>
     <string>REPLACE_WITH_ROLE</string>
+    <key>SOVEREIGN_AZURE_REASONING_EFFORT</key>
+    <string>REPLACE_WITH_REASONING_EFFORT</string>
+    <key>SOVEREIGN_AZURE_LEAD_PRIORITY</key>
+    <string>REPLACE_WITH_LEAD_PRIORITY</string>
     <key>SOVEREIGN_AZURE_TOKEN_SCOPE</key>
     <string>REPLACE_WITH_TOKEN_SCOPE</string>
     <key>SOVEREIGN_AZURE_AUTH_MODE</key>
