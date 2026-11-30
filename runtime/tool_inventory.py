@@ -411,6 +411,10 @@ def tool_inventory_feedback(
         if record.get("record_type") == "cycle_receipt"
     ]
     cycles_since_observed = len(later_receipts)
+    # Desk validation round 8, L48: a host may resubmit an older manifest
+    # and say so (payload stale, carry_forward). The cited record is then
+    # not an observation of the latest cycle, however recent the record.
+    carried_forward = _carry_forward_summary(payload.get("carry_forward"))
 
     connectors = []
     action_count = 0
@@ -485,9 +489,11 @@ def tool_inventory_feedback(
         "full_inventory_command": command,
         "complete_for_current_session": payload.get(
             "complete_for_current_session") is True,
-        "observed_in_latest_cycle": cycles_since_observed == 0,
+        "observed_in_latest_cycle": (
+            cycles_since_observed == 0 and carried_forward is None),
         "cycles_since_observed": cycles_since_observed,
-        "stale": cycles_since_observed > 0,
+        "stale": payload.get("stale") is True or cycles_since_observed > 0,
+        "carry_forward": carried_forward,
         "inventory_sha256": canonical_inventory_hash(payload),
         "connector_count": len(connectors),
         "action_count": action_count,
@@ -528,10 +534,29 @@ def tool_inventory_feedback(
             "This is a bounded digest, not the live callable inventory. "
             "The full immutable manifest is retrievable with "
             "full_inventory_command. stale=true means later accepted cycles "
-            "did not submit a fresh manifest; inspect the current connector "
-            "tools and re-enumerate every exposed action before relying on "
-            "capability availability."
+            "did not submit a fresh manifest, or the cited record itself is "
+            "marked stale; carry_forward (count, source_cycle_id) means it "
+            "repeats an older manifest, so observed_at is that older "
+            "observation and it was not observed in the latest cycle. "
+            "Inspect the current connector tools and re-enumerate every "
+            "exposed action before relying on capability availability."
         ),
+    }
+
+
+def _carry_forward_summary(value: Any) -> dict[str, Any] | None:
+    """The cited record's own carry-forward marker, bounded to how many
+    times and from which cycle; ``None`` when it does not carry one."""
+    if not value:
+        return None
+    value = value if isinstance(value, Mapping) else {}
+    count = value.get("count")
+    source_cycle_id = value.get("source_cycle_id")
+    return {
+        "count": (count if isinstance(count, int)
+                  and not isinstance(count, bool) else None),
+        "source_cycle_id": (str(source_cycle_id)[:200]
+                            if source_cycle_id else None),
     }
 
 

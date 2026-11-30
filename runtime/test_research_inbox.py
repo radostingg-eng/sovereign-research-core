@@ -41,13 +41,58 @@ class ResearchInboxTests(unittest.TestCase):
             [],
         )
 
+    def test_missing_lead_priority_reads_as_normal(self):
+        value = record()
+        encoded = json.dumps(value).encode()
+
+        self.assertEqual(
+            validate_inbox_record(value, byte_length=len(encoded)),
+            [],
+        )
+
     def test_private_account_keys_are_refused_recursively(self):
-        value = record(result={"positions": [{"symbol": "MSFT"}]})
+        value = record(result={"positions": [{"symbol": "QZXX"}]})
 
         self.assertIn(
             "research_inbox_forbidden:/result/positions",
             validate_inbox_record(value, byte_length=100),
         )
+
+    def test_summary_sorts_primary_leads_before_truncation(self):
+        root = Path(tempfile.mkdtemp(prefix="research-inbox-"))
+        worker = root / "research_inbox" / "azure-a"
+        worker.mkdir(parents=True)
+        result = {
+            "summary": "Bounded result.",
+            "hypotheses": [],
+            "evidence_needed": [],
+            "counterevidence": [],
+            "uncertainties": [],
+            "suggested_next_question": "Next?",
+        }
+        for index in range(13):
+            worker.joinpath(f"{index:02d}.json").write_text(json.dumps(record(
+                record_id=f"lead-{index:02d}",
+                observed_at=f"2026-09-20T01:{index:02d}:00Z",
+                expires_at="2026-09-20T04:00:00Z",
+                lead_priority=("primary" if index == 0 else "normal"),
+                target={
+                    "question_id": f"q-{index:02d}",
+                    "question": "What changes the decision?",
+                },
+                result=result,
+                quality={"result_schema_complete": True},
+            )), encoding="utf-8")
+
+        summary = research_inbox_summary(
+            root,
+            now=datetime(2026, 9, 20, 2, tzinfo=timezone.utc),
+            limit=12,
+        )
+
+        self.assertEqual(summary["items"][0]["record_id"], "lead-00")
+        self.assertEqual(summary["items"][0]["lead_priority"], "primary")
+        self.assertIn("lead-00", summary["adoption_required_record_ids"])
 
     def test_new_telemetry_shape_rejects_unallowlisted_fields(self):
         value = record(

@@ -1,0 +1,86 @@
+{
+ "cik": 796343,
+ "taxonomy": "us-gaap",
+ "tag": "Revenues",
+ "label": "Revenues",
+ "description": "Amount of revenue recognized from goods sold, services rendered, insurance premiums, or other activities that constitute an earning process. Includes, but is not limited to, investment and interest income before deduction of interest expense when recognized as a component of revenue, and sales and trading gain (loss).",
+ "entityName": "FIXTUREQQQQ INC.",
+ "units": {
+  "USD": [
+   {
+    "start": "2025-03-01",
+    "end": "2025-05-30",
+    "val": 5873000000,
+    "accn": "0000796343-25-000073",
+    "fy": 2025,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2025-06-25"
+   },
+   {
+    "start": "2025-03-01",
+    "end": "2025-05-30",
+    "val": 5873000000,
+    "accn": "0000796343-26-000112",
+    "fy": 2026,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2026-06-15",
+    "frame": "CY2025Q2"
+   },
+   {
+    "start": "2025-05-31",
+    "end": "2025-08-29",
+    "val": 5988000000,
+    "accn": "0000796343-25-000107",
+    "fy": 2025,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2025-09-24"
+   },
+   {
+    "start": "2025-05-31",
+    "end": "2025-08-29",
+    "val": 5988000000,
+    "accn": "0000796343-26-000156",
+    "fy": 2026,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2026-09-22",
+    "frame": "CY2025Q3"
+   },
+   {
+    "start": "2026-02-28",
+    "end": "2026-05-29",
+    "val": 6618000000,
+    "accn": "0000796343-26-000112",
+    "fy": 2026,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2026-06-15",
+    "frame": "CY2026Q2"
+   },
+   {
+    "start": "2025-11-29",
+    "end": "2026-08-28",
+    "val": 19776000000,
+    "accn": "0000796343-26-000156",
+    "fy": 2026,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2026-09-22"
+   },
+   {
+    "start": "2026-05-30",
+    "end": "2026-08-28",
+    "val": 6760000000,
+    "accn": "0000796343-26-000156",
+    "fy": 2026,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2026-09-22",
+    "frame": "CY2026Q3"
+   }
+  ]
+ }
+}

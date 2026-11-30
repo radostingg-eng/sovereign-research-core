@@ -1,7 +1,14 @@
+import copy
 import difflib
+import hashlib
 import inspect
+import subprocess
+import sys
 import unittest
+from functools import lru_cache
 from pathlib import Path
+
+import pytest
 
 from .sandbox import (DEFAULT_COMMAND, SandboxError, SandboxReport, run_candidate,
                       verify_sandbox_report)
@@ -11,6 +18,7 @@ from .self_improvement import (MutationProposal, evaluate_mutation, promote_muta
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+pytestmark = pytest.mark.usefixtures("cached_head_export")
 PROMPT_PATH = REPO_ROOT / "prompts" / "host-standing-schedule.md"
 HEADER = '"""Which strategy families the host has actually used, and which it has not.'
 
@@ -60,6 +68,20 @@ def prompt_patch(*, invalid):
     ))
 
 
+@lru_cache(maxsize=4)
+def _compiled_report_at_head(head, patch):
+    """Run each identical HEAD, patch and command once; keep the real report."""
+    return run_candidate(proposal(patch), repo_root=REPO_ROOT)
+
+
+def _compiled_report(patch):
+    head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    return copy.deepcopy(_compiled_report_at_head(head, patch))
+
+
 class SandboxActuallyRunsTests(unittest.TestCase):
     """`sandbox_passed` used to be a boolean the caller supplied.
 
@@ -69,28 +91,28 @@ class SandboxActuallyRunsTests(unittest.TestCase):
     """
 
     def test_a_compiling_candidate_passes(self):
-        report = run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
+        report = _compiled_report(COMPILES)
         self.assertTrue(report.passed)
         self.assertEqual(report.exit_code, 0)
 
     def test_a_candidate_that_breaks_the_build_fails(self):
-        report = run_candidate(proposal(BREAKS_BUILD), repo_root=REPO_ROOT)
+        report = _compiled_report(BREAKS_BUILD)
         self.assertFalse(report.passed)
         self.assertNotEqual(report.exit_code, 0)
 
     def test_passed_is_derived_from_the_exit_code(self):
-        good = run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
-        bad = run_candidate(proposal(BREAKS_BUILD), repo_root=REPO_ROOT)
+        good = _compiled_report(COMPILES)
+        bad = _compiled_report(BREAKS_BUILD)
         self.assertEqual(good.passed, good.exit_code == 0)
         self.assertEqual(bad.passed, bad.exit_code == 0)
 
     def test_different_candidates_produce_different_tree_digests(self):
-        good = run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
-        bad = run_candidate(proposal(BREAKS_BUILD), repo_root=REPO_ROOT)
+        good = _compiled_report(COMPILES)
+        bad = _compiled_report(BREAKS_BUILD)
         self.assertNotEqual(good.tree_digest, bad.tree_digest)
 
     def test_the_report_names_the_command_it_ran(self):
-        report = run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
+        report = _compiled_report(COMPILES)
         self.assertEqual(report.command, DEFAULT_COMMAND)
 
     def test_the_working_tree_is_untouched(self):
@@ -101,6 +123,22 @@ class SandboxActuallyRunsTests(unittest.TestCase):
         after = target.read_text(encoding="utf-8")
         self.assertEqual(before, after)
         self.assertNotIn("# candidate marker", after)
+
+    def test_candidate_command_cannot_mutate_the_next_checkout(self):
+        original = hashlib.sha256((REPO_ROOT / "SYSTEM.md").read_bytes()).hexdigest()
+        changed = run_candidate(
+            proposal(COMPILES), repo_root=REPO_ROOT,
+            command=(sys.executable, "-c",
+                     "from pathlib import Path; Path('SYSTEM.md').write_text('changed')"),
+        )
+        self.assertTrue(changed.passed)
+        clean = run_candidate(
+            proposal(COMPILES), repo_root=REPO_ROOT,
+            command=(sys.executable, "-c",
+                     "from pathlib import Path; import hashlib; "
+                     f"assert hashlib.sha256(Path('SYSTEM.md').read_bytes()).hexdigest() == {original!r}"),
+        )
+        self.assertTrue(clean.passed)
 
     def test_prompt_invariant_runs_even_when_requested_command_passes(self):
         original = PROMPT_PATH.read_text(encoding="utf-8")
@@ -181,7 +219,7 @@ class NotRunIsNotTheSameAsFailedTests(unittest.TestCase):
 class ReportsAreBoundToTheirProposalTests(unittest.TestCase):
 
     def report(self):
-        return run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
+        return _compiled_report(COMPILES)
 
     def test_a_matching_report_verifies(self):
         self.assertEqual(verify_sandbox_report(self.report(), proposal(COMPILES)), [])
@@ -215,7 +253,7 @@ class EndToEndPromotionTests(unittest.TestCase):
 
     def test_a_real_passing_run_reaches_promotion(self):
         candidate = proposal(COMPILES)
-        report = run_candidate(candidate, repo_root=REPO_ROOT)
+        report = _compiled_report(COMPILES)
         verdict = evaluate_mutation(candidate, sandbox_report=report,
                                     measurement_suite=_measured(candidate),
                                     **self.EVIDENCE)
@@ -233,7 +271,7 @@ class EndToEndPromotionTests(unittest.TestCase):
 
     def test_a_real_failing_run_is_rejected(self):
         candidate = proposal(BREAKS_BUILD)
-        report = run_candidate(candidate, repo_root=REPO_ROOT)
+        report = _compiled_report(BREAKS_BUILD)
         verdict = evaluate_mutation(candidate, sandbox_report=report,
                                     measurement_suite=_measured(candidate),
                                     **self.EVIDENCE)
@@ -247,7 +285,7 @@ class EndToEndPromotionTests(unittest.TestCase):
         self.assertIn("sandbox_evidence_required", verdict.reason)
 
     def test_a_report_from_another_candidate_does_not_authorize_promotion(self):
-        report = run_candidate(proposal(COMPILES), repo_root=REPO_ROOT)
+        report = _compiled_report(COMPILES)
         other = proposal(COMPILES, targets=("runtime/research.py",))
         verdict = evaluate_mutation(other, sandbox_report=report, **self.EVIDENCE)
         self.assertNotEqual(verdict.status, "eligible")

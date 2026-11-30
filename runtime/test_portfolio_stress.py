@@ -95,7 +95,7 @@ class GeneratorExhaustionTests(unittest.TestCase):
     is the most dangerous direction a stress number can be wrong in.
     """
 
-    POSITIONS = [{"symbol": "MSFT", "asset_class": "STK",
+    POSITIONS = [{"symbol": "QZXX", "asset_class": "STK",
                   "market_value": 100_000.0, "beta": 1.0}]
     SCENARIOS = [{"name": "mild", "equity_shock": -0.10},
                  {"name": "severe", "equity_shock": -0.30},
@@ -127,6 +127,48 @@ class GeneratorExhaustionTests(unittest.TestCase):
                                   scenarios=(s for s in self.SCENARIOS))
         notionals = {r["modeled_notional"] for r in results}
         self.assertEqual(notionals, {100_000.0})
+
+
+class AttestedPositionStressTests(unittest.TestCase):
+    """#416: an attested position has no market_value, only a weight-of-NAV
+    percentage. Stress must use that weight to reconstruct an approximate
+    dollar exposure, never the old market_value default of 0.0 (which
+    silently zeroed every attested position's contribution), and a position
+    with neither market_value nor weight_pct must be reported as
+    unavailable, not silently modeled at zero."""
+
+    def test_weight_pct_drives_the_same_pnl_as_the_equivalent_market_value(self):
+        by_weight = scenario_stress(
+            positions=[{"symbol": "QZXX", "asset_class": "STK",
+                        "side": "long", "weight_pct": 10.0, "beta": 1.0}],
+            nav=1_000_000,
+            scenarios=[{"name": "crash", "equity_shock": -0.50}])
+        by_value = scenario_stress(
+            positions=[{"symbol": "QZXX", "asset_class": "STK",
+                        "market_value": 100_000.0, "beta": 1.0}],
+            nav=1_000_000,
+            scenarios=[{"name": "crash", "equity_shock": -0.50}])
+        self.assertAlmostEqual(by_weight[0]["pnl"], by_value[0]["pnl"])
+        self.assertEqual(by_weight[0]["unavailable_attested"], [])
+
+    def test_a_short_attested_position_inverts_the_sign(self):
+        result = scenario_stress(
+            positions=[{"symbol": "QZXX", "asset_class": "STK",
+                        "side": "short", "weight_pct": 10.0, "beta": 1.0}],
+            nav=1_000_000,
+            scenarios=[{"name": "crash", "equity_shock": -0.50}])
+        # A short position gains when the market falls.
+        self.assertAlmostEqual(result[0]["pnl"], 50_000.0)
+
+    def test_a_position_with_neither_field_is_unavailable_not_zero(self):
+        result = scenario_stress(
+            positions=[{"symbol": "GME", "asset_class": "STK", "beta": 1.0}],
+            nav=1_000_000,
+            scenarios=[{"name": "crash", "equity_shock": -0.50}])
+        self.assertEqual(result[0]["pnl"], 0.0)
+        self.assertEqual(result[0]["modeled_notional"], 0.0)
+        self.assertEqual(result[0]["unmodeled_notional"], 0.0)
+        self.assertEqual(result[0]["unavailable_attested"], ["GME"])
 
 
 
@@ -188,7 +230,7 @@ class CurrencyMixingTests(unittest.TestCase):
 
     def positions(self):
         return [
-            {"underlying": "MSFT", "currency": "USD", "contracts": 1, "side": "SELL",
+            {"underlying": "QZXX", "currency": "USD", "contracts": 1, "side": "SELL",
              "right": "P", "strike": 100.0, "expiry": "2026-12-18",
              "contract_multiplier": 100},
             {"underlying": "SAP", "currency": "EUR", "contracts": 1, "side": "SELL",
@@ -235,7 +277,7 @@ class CurrencyMixingTests(unittest.TestCase):
         # because one underlying is one currency; when that assumption
         # breaks it must say so rather than add them.
         dual = self.positions()
-        dual[1]["underlying"] = "MSFT"
+        dual[1]["underlying"] = "QZXX"
         with self.assertRaises(ValueError) as ctx:
             assignment_by_underlying(self.rows(dual))
         self.assertIn("mixed_currencies_for_underlying", str(ctx.exception))
@@ -244,7 +286,7 @@ class CurrencyMixingTests(unittest.TestCase):
         # A bare number with no unit attached is how the mixing happened.
         aggregated = assignment_by_underlying(self.rows())
         self.assertEqual(aggregated["SAP"]["currency"], "EUR")
-        self.assertEqual(aggregated["MSFT"]["currency"], "USD")
+        self.assertEqual(aggregated["QZXX"]["currency"], "USD")
 
 
 class ShortOptionSignTests(unittest.TestCase):

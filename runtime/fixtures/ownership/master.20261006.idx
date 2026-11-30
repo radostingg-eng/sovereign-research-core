@@ -1,0 +1,14 @@
+Description:           Daily Index of EDGAR Dissemination Feed by Company Name
+Last Data Received:    October 6, 2026
+Comments:              webmaster@sec.gov
+Anonymous FTP:         ftp://ftp.sec.gov/edgar/
+ 
+ 
+ 
+ 
+CIK|Company Name|Form Type|Date Filed|File Name
+--------------------------------------------------------------------------------
+900001|Northwind Tools Inc.|4|20261006|edgar/data/900001/0000900001-26-000201.txt
+800001|Adams Avery|4|20261006|edgar/data/900001/0000900001-26-000201.txt
+900001|Northwind Tools Inc.|10-Q|20261006|edgar/data/900001/0000900001-26-000199.txt
+900099|Unwatched Corp|4|20261006|edgar/data/900099/0000900099-26-000001.txt

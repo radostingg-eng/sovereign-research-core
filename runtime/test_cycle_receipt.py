@@ -97,6 +97,10 @@ class CycleReceiptTests(unittest.TestCase):
         self.assertEqual(validate_receipt(receipt), [])
         receipt["executor_provenance"]["receipt_writer"] = "github_fallback"
         self.assertIn("receipt_hash_mismatch", validate_receipt(receipt))
+        receipt["executor_provenance"]["receipt_writer"] = "github_event"
+        receipt["stages"][0]["executor_origin"] = "github_event"
+        self.assertEqual(validate_receipt(receipt), ["receipt_hash_mismatch"])
+        receipt["stages"][0]["executor_origin"] = "local_primary"
         receipt["executor_provenance"]["receipt_writer"] = "invalid"
         self.assertIn("executor_origin_invalid", validate_receipt(receipt))
         receipt["executor_provenance"]["receipt_writer"] = ["invalid"]

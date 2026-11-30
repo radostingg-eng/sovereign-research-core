@@ -14,6 +14,7 @@ from .instruction_reconciliation import (
     validate_instruction_reconciliations,
 )
 from .run_host_cycle import run_one
+from .test_decision_cards import accepted_read
 from .test_research_allocation import valid_input
 from .test_tool_provenance import upgrade_tool_calls_to_v4
 
@@ -34,7 +35,7 @@ def proposal_record():
             "instruction": {
                 "action": "BUY_TO_CLOSE",
                 "contract_id_ex": "776900613@SMART",
-                "contract_description": "WHR Jan 15 2027 $40 PUT",
+                "contract_description": "QZJ Jan 15 2027 $40 PUT",
                 "quantity": 6,
                 "order_type": "LIMIT",
                 "limit_price": 10.0,
@@ -72,7 +73,7 @@ def account_order(**overrides):
     value = {
         "order_id": "order-1",
         "contract_id": 776900613,
-        "symbol": "WHR",
+        "symbol": "QZJ",
         "side": "BUY",
         "quantity": 6,
         "order_type": "LIMIT",
@@ -89,7 +90,7 @@ def account_trade(**overrides):
         "trade_id": "trade-1",
         "order_id": "order-1",
         "contract_id": 776900613,
-        "symbol": "WHR",
+        "symbol": "QZJ",
         "side": "BUY",
         "size": 6,
         "price": 9.8,
@@ -331,6 +332,83 @@ class InstructionReconciliationDerivationTests(unittest.TestCase):
         self.assertTrue(payload["live_trade_observed"])
         self.assertEqual(payload["execution_state"], "executed")
 
+    def test_attested_orders_and_trades_reconcile_unchanged(self):
+        """#416: a host_attestation account_orders/account_trades evidence
+        row keeps order_id/symbol/side/quantity, so reconciliation matching
+        must work exactly like the raw connector_response form above. The
+        attested order shape carries no per-row timestamp, so the proposal
+        fixture used here omits fresh_get (unlike proposal_record() above)
+        -- _proposal_creation_time then resolves to None and the existing
+        _after_creation gate trivially passes, exactly as it would for any
+        other proposal with no known creation time."""
+        proposal = {
+            "record_id": "order-instruction-recovery:cycle-recovery:102",
+            "record_type": "order_instruction_event",
+            "payload": {
+                "cycle_id": "cycle-recovery",
+                "recovered_from_cycle": RECOMMENDATION_ID,
+                "operation": "recovered_create",
+                "instruction_id": INSTRUCTION_ID,
+                "instruction": {
+                    "action": "BUY_TO_CLOSE",
+                    "contract_id_ex": "776900613@SMART",
+                    "contract_description": "QZJ Jan 15 2027 $40 PUT",
+                    "quantity": 6,
+                    "order_type": "MARKET",
+                },
+            },
+        }
+        data = reconciliation_input(disposition="accepted")
+        orders_call, trades_call = data["research"][0]["tool_calls"]
+        orders_call["provenance"]["result_origin"] = "host_attestation"
+        orders_call["provenance"]["capture"]["capture_origin"] = (
+            "host_attestation"
+        )
+        orders_call["result"] = {
+            "attestation_schema_version": 1,
+            "orders": [{
+                "order_id": "order-1",
+                "conid": 776900613,
+                "symbol": "QZJ",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "status": "Submitted",
+                "quantity": 6,
+            }],
+        }
+        trades_call["provenance"]["result_origin"] = "host_attestation"
+        trades_call["provenance"]["capture"]["capture_origin"] = (
+            "host_attestation"
+        )
+        trades_call["result"] = {
+            "attestation_schema_version": 1,
+            "trades": [{
+                "trade_id": "trade-1",
+                "conid": 776900613,
+                "symbol": "QZJ",
+                "side": "BUY",
+                "quantity": 6,
+                "trade_time": "2026-09-17T15:30:00Z",
+            }],
+        }
+        self.assertEqual(
+            validate_instruction_reconciliations(
+                data["instruction_reconciliations"],
+                data=data,
+                records=[proposal],
+            ),
+            [],
+        )
+        payload = _payload(
+            data["instruction_reconciliations"][0],
+            data=data,
+            records=[proposal],
+        )
+        self.assertEqual(payload["status"], "accepted_unchanged")
+        self.assertTrue(payload["live_order_observed"])
+        self.assertTrue(payload["live_trade_observed"])
+        self.assertEqual(payload["execution_state"], "executed")
+
     def test_rejected_with_account_activity_remains_unknown(self):
         data = reconciliation_input(
             disposition="rejected",
@@ -528,3 +606,67 @@ class InstructionReconciliationPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def reconciliation_record(reconciliation_id, status, created):
+    return {
+        "record_type": "instruction_reconciliation",
+        "record_id": f"instruction-reconciliation:{reconciliation_id}",
+        "payload": {
+            "reconciliation_id": reconciliation_id,
+            "instruction_id": INSTRUCTION_ID,
+            "instruction_created_at": created,
+            "status": status,
+            "execution_state": "not_observed",
+            "operator_observation": {"disposition": "deleted"},
+        },
+    }
+
+
+class ReusedInstructionIdTests(unittest.TestCase):
+    """IBKR reused 102: a 09-17 QZJ instruction the operator deleted, then
+    the 10-27 QWK roll combo (2026-10-29 host runs read a conflict)."""
+
+    OLD_EPOCH = "2026-09-17T00:03:56.713Z"
+    QWK_COMBO = accepted_read("cycle-mbgread", [{
+        "id": INSTRUCTION_ID, "symbol": "QWK", "side": "BUY",
+        "contract_id_ex": "0;;;1@EUREX/1,2@EUREX/-1", "quantity": 1,
+        "order_type": "LIMIT", "limit_price": -0.5,
+        "creation_time": "2026-10-27T14:10:03.637Z",
+    }], as_of="2026-10-27T17:00:00Z")
+
+    def test_an_ended_reconciliation_of_an_earlier_epoch_is_closed(self):
+        deleted = reconciliation_record(
+            "reconciliation-102-deleted", "deleted_saved_only",
+            self.OLD_EPOCH)
+        before = instruction_reconciliation_summary([deleted])
+        self.assertEqual(before["active_count"], 1)
+        self.assertEqual(before["items"][0]["instruction_epoch"],
+                         "2026-09-17T00:03:56.713000Z")
+        self.assertEqual(before["closed_earlier_epochs"], [])
+        after = instruction_reconciliation_summary(
+            [deleted, *self.QWK_COMBO])
+        self.assertEqual(
+            (after["active_count"], after["items"],
+             after["counts_by_status"], after["total_records"]),
+            (0, [], {}, 1))
+        self.assertEqual(after["closed_earlier_epochs"], [{
+            "reconciliation_id": "reconciliation-102-deleted",
+            "instruction_id": INSTRUCTION_ID,
+            "instruction_epoch": "2026-09-17T00:03:56.713000Z",
+            "status": "deleted_saved_only",
+            "current_epoch": "2026-10-27T14:10:03.637000Z",
+        }])
+
+    def test_an_earlier_epoch_not_ended_stays_open(self):
+        unknown = reconciliation_record(
+            "reconciliation-102-unknown", "unknown", self.OLD_EPOCH)
+        summary = instruction_reconciliation_summary(
+            [unknown, *self.QWK_COMBO])
+        self.assertEqual(summary["active_count"], 1)
+        self.assertEqual(
+            [(item["reconciliation_id"], item["instruction_epoch"])
+             for item in summary["items"]],
+            [("reconciliation-102-unknown", "2026-09-17T00:03:56.713000Z")])
+        self.assertEqual(summary["closed_earlier_epochs"], [])
+

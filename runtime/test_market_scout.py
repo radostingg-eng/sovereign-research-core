@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from host_tools.preflight import preflight
+
 from .audit_store import AuditJournal
 from .market_scout import (
     derived_market_scout_usage,
@@ -39,10 +41,17 @@ def _dispositions():
 
 
 def _valid_input():
-    return upgrade_tool_calls_to_v4(add_market_scout(post_effective_full_cycle(
+    data = upgrade_tool_calls_to_v4(add_market_scout(post_effective_full_cycle(
         host_input_schema_version=3,
         learning_stage_dispositions=_dispositions(),
     )))
+    data["decision"]["change_conditions"] = [{
+        "id": "reconsider",
+        "condition": "New evidence changes the research premise.",
+        "observation_rule": "Compare the next verified research result.",
+        "evidence": ["stage:research_director"],
+    }]
+    return data
 
 
 class MarketScoutValidationTests(unittest.TestCase):
@@ -322,6 +331,36 @@ class MarketScoutPersistenceTests(unittest.TestCase):
         )
         self.assertTrue(market_scout_summary(records)["available"])
 
+
+
+    def test_host_preflight_catches_dangling_scout_evidence_ids(self):
+        from .test_semantic_candidate import semantic_candidate
+
+        data = semantic_candidate()
+        data["market_scout_report"]["candidates"][0][
+            "evidence_tool_call_ids"
+        ] = ["missing-scout-call"]
+
+        result = preflight(json.dumps(data), json.dumps({}))
+        self.assertTrue(any(
+            problem["code"]
+            == "market_scout_candidate_evidence_invalid:0:dangling:missing-scout-call"
+            for problem in result["problems"]
+        ))
+
+    def test_host_preflight_catches_unknown_scout_agenda_link(self):
+        from .test_semantic_candidate import semantic_candidate
+
+        data = semantic_candidate()
+        candidate = data["research_agenda"]["candidates"][0]
+        candidate["scout_candidate_id"] = "missing-scout-candidate"
+
+        result = preflight(json.dumps(data), json.dumps({}))
+        self.assertTrue(any(
+            problem["code"]
+            == "market_scout_agenda_link_invalid:0:unknown"
+            for problem in result["problems"]
+        ))
 
 if __name__ == "__main__":
     unittest.main()

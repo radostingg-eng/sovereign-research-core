@@ -1,10 +1,26 @@
-"""Validate, persist, and summarize schema-v3 learning dispositions."""
+"""Validate, persist, and summarize schema-v3 learning dispositions.
+
+Protocol v2 slice 5 (``learning_dispositions_cutover``): after its cutover a
+full cycle marked ``learning_dispositions_shape: "sparse-v1"`` sends rows only
+for stages that carry an artifact; each omitted stage still gets its
+``learning-disposition`` record, with the exact implied no_change payload.
+"""
 from __future__ import annotations
 
 import re
 from typing import Any, Mapping, Sequence
 
+from .learning_dispositions_cutover import (
+    LEARNING_DISPOSITIONS_SHAPE_KEY,
+    SPARSE_SHAPE,
+    implied_learning_stages,
+    implied_no_change_payload,
+    implied_payload_errors,
+    is_implied_payload,
+    sparse_learning_dispositions_allowed,
+)
 from .schema_versions import STRUCTURED_FULL_CYCLE_VERSIONS
+from .timestamps import effective_as_of
 
 LEARNING_DISPOSITION_SCHEMA_VERSION = 3
 LEARNING_DISPOSITION_SCHEMA_VERSIONS = STRUCTURED_FULL_CYCLE_VERSIONS
@@ -131,6 +147,17 @@ def validate_learning_dispositions(
         return ["learning_dispositions_required"]
 
     errors: list[str] = []
+    # Protocol v2 slice 5: only a post-cutover cycle with the builder's
+    # marker may omit stages; a pre-cutover marker is ignored.
+    sparse = False
+    if (
+        LEARNING_DISPOSITIONS_SHAPE_KEY in data
+        and sparse_learning_dispositions_allowed(data)
+    ):
+        if data.get(LEARNING_DISPOSITIONS_SHAPE_KEY) != SPARSE_SHAPE:
+            errors.append("learning_disposition_shape_invalid:value")
+        else:
+            sparse = True
     rows_by_stage: dict[str, Mapping[str, Any]] = {}
     current_evidence = _current_evidence_refs(data)
     declared_artifacts = _declared_artifact_refs(data)
@@ -261,9 +288,32 @@ def validate_learning_dispositions(
                     f"{index}:mutation_wrong_stage"
                 )
 
-    for stage_id in LEARNING_STAGES:
-        if stage_id not in rows_by_stage:
-            errors.append(f"learning_disposition_missing_stage:{stage_id}")
+    missing = [
+        stage_id for stage_id in LEARNING_STAGES
+        if stage_id not in rows_by_stage
+    ]
+    if not sparse:
+        errors.extend(
+            f"learning_disposition_missing_stage:{stage_id}"
+            for stage_id in missing
+        )
+        return sorted(set(errors))
+    # sparse-v1: the omitted stages are recorded as no_change, so they must
+    # exist and none may hide an artifact the candidate declares.
+    if not missing:
+        errors.append("learning_disposition_shape_invalid:no_omitted_stage")
+    cited = {
+        _text(ref)
+        for row in value if isinstance(row, Mapping)
+        for ref in (
+            row.get("artifact_refs")
+            if isinstance(row.get("artifact_refs"), list) else ()
+        )
+    }
+    errors.extend(
+        f"learning_disposition_artifact_row_missing:{ref}"
+        for ref in sorted(declared_artifacts - cited)
+    )
     return sorted(set(errors))
 
 
@@ -415,6 +465,11 @@ def disposition_reconciliation_errors(
                 f"learning_disposition_schema_version:{stage_id}")
         if payload.get("stage_id") != stage_id:
             errors.append(f"learning_disposition_stage_mismatch:{stage_id}")
+        if is_implied_payload(payload):
+            # Protocol v2 slice 5: an omitted stage's record is exact; its
+            # fixed rationale and empty evidence are checked by that.
+            errors.extend(implied_payload_errors(stage_id, payload))
+            continue
         disposition = payload.get("disposition")
         artifact_refs = payload.get("artifact_refs")
         if disposition == "no_change":
@@ -579,17 +634,25 @@ def persist_learning_dispositions(
         for row in rows
         if isinstance(row, Mapping)
     }
+    implied = implied_learning_stages(data)
     for stage_id in LEARNING_STAGES:
-        row = by_stage[stage_id]
-        artifact_refs = list(row.get("artifact_refs") or ())
-        payload = {
-            "host_input_schema_version": receipt_version,
-            "stage_id": stage_id,
-            "disposition": row["disposition"],
-            "rationale": row["rationale"],
-            "evidence": list(row["evidence"]),
-            "artifact_refs": artifact_refs,
-        }
+        if stage_id in implied:
+            # Protocol v2 slice 5: an omitted stage is recorded as no_change.
+            payload = implied_no_change_payload(
+                stage_id,
+                host_input_schema_version=receipt_version,
+                as_of=effective_as_of(data),
+            )
+        else:
+            row = by_stage[stage_id]
+            payload = {
+                "host_input_schema_version": receipt_version,
+                "stage_id": stage_id,
+                "disposition": row["disposition"],
+                "rationale": row["rationale"],
+                "evidence": list(row["evidence"]),
+                "artifact_refs": list(row.get("artifact_refs") or ()),
+            }
         record_id = f"learning-disposition:{cycle_id}:{stage_id}"
         existing = next(
             (
@@ -617,13 +680,58 @@ def persist_learning_dispositions(
         )
         records = journal.read()
 
-    errors = disposition_reconciliation_errors(
-        receipt_record, journal.read())
+    records = journal.read()
+    errors = disposition_reconciliation_errors(receipt_record, records)
+    errors.extend(learning_disposition_shape_errors(
+        data, records, cycle_id=cycle_id,
+    ))
     if errors:
         raise ValueError(
             "learning_disposition_reconciliation_failed:"
             + ",".join(errors)
         )
+
+
+def learning_disposition_shape_errors(
+    data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    *,
+    cycle_id: str,
+) -> list[str]:
+    """Protocol v2 slice 5: the persisted records match the input's marker.
+
+    Every stage the marked input omitted has exactly the implied no_change
+    payload for this cycle's as_of, and no other stage carries the marker.
+    Missing records are left to ``disposition_reconciliation_errors``.
+    """
+    implied = set(implied_learning_stages(data))
+    errors: list[str] = []
+    for stage_id in LEARNING_STAGES:
+        record_id = f"learning-disposition:{cycle_id}:{stage_id}"
+        payload = next((
+            record.get("payload") for record in records
+            if record.get("record_id") == record_id
+        ), None)
+        if not isinstance(payload, Mapping):
+            continue
+        if stage_id in implied:
+            expected = implied_no_change_payload(
+                stage_id,
+                host_input_schema_version=payload.get(
+                    "host_input_schema_version"),
+                as_of=effective_as_of(data),
+            )
+            if dict(payload) != expected:
+                errors.append(
+                    f"learning_disposition_shape_mismatch:{stage_id}:"
+                    "not_implied"
+                )
+        elif is_implied_payload(payload):
+            errors.append(
+                f"learning_disposition_shape_mismatch:{stage_id}:"
+                "implied_without_omission"
+            )
+    return errors
 
 
 def learning_disposition_summary(
@@ -637,14 +745,19 @@ def learning_disposition_summary(
         payload = record.get("payload")
         if not isinstance(payload, Mapping):
             continue
-        rows.append({
+        row = {
             "record_id": record.get("record_id"),
             "stage_id": payload.get("stage_id"),
             "disposition": payload.get("disposition"),
             "rationale": payload.get("rationale"),
             "evidence": list(payload.get("evidence") or ()),
             "artifact_refs": list(payload.get("artifact_refs") or ()),
-        })
+        }
+        if is_implied_payload(payload):
+            # Protocol v2 slice 5: no row was sent; the Mac recorded it.
+            row[LEARNING_DISPOSITIONS_SHAPE_KEY] = payload.get(
+                LEARNING_DISPOSITIONS_SHAPE_KEY)
+        rows.append(row)
     recent = rows[-MAX_FEEDBACK_ROWS:]
     return {
         "count": len(rows),

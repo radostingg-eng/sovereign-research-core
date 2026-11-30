@@ -670,6 +670,263 @@ class ApprovalIsBoundToContentTests(unittest.TestCase):
         self.assertEqual(result["self_improvement"]["version"], 1)
 
 
+class MutationLifecycleTimestampTests(unittest.TestCase):
+    def proposal(self):
+        return MutationProposal(
+            mutation_id="m-ts",
+            parent_version="v0",
+            mutation_type="runtime",
+            targets=("runtime/ok.py",),
+            rationale="test",
+            failure_ids=("f1",),
+            patch="",
+            expected_effect="test",
+            counter_metrics=("cost",),
+            sample_requirement=1,
+            evaluation_window="test",
+            rollback_condition="test",
+            created_at="2026-09-27T12:00:00Z",
+        )
+
+    def evaluation(self, proposal):
+        return MutationEvaluation(
+            proposal.mutation_id, "eligible", 1, 1.0, {"cost": 0.0},
+            {"cost": "lower_is_better"}, True, True, False,
+            "evidence_gate_passed", proposal_digest(proposal),
+        )
+
+    def test_promotion_records_timestamp_and_retires_prior_timestamp(self):
+        first = self.proposal()
+        state = promote_mutation(
+            {"self_improvement": {"version": 0, "mutations": []}},
+            first, self.evaluation(first), deployment_report=deployment_for(first),
+        )
+        self.assertTrue(state["self_improvement"]["mutations"][0].get("promoted_at"))
+
+        second = MutationProposal(
+            **{**first.__dict__, "mutation_id": "m-ts-2",
+               "patch": "changed", "failure_ids": ("f2",)}
+        )
+        # Use a matching deployment/evaluation for the second content.
+        state = promote_mutation(
+            state, second, self.evaluation(second),
+            deployment_report=deployment_for(second),
+        )
+        old = next(x for x in state["self_improvement"]["mutations"]
+                   if x["mutation_id"] == "m-ts")
+        self.assertEqual(old["state"], "retired")
+        self.assertTrue(old.get("retired_at"))
+
+    def test_rollback_records_rollback_and_retirement_timestamp(self):
+        proposal = self.proposal()
+        state = promote_mutation(
+            {"self_improvement": {"version": 0, "mutations": []}},
+            proposal, self.evaluation(proposal), deployment_report=deployment_for(proposal),
+        )
+        rolled = rollback_mutation(
+            state, reason="measured degradation", restore_version="v0",
+        )
+        entry = rolled["self_improvement"]["mutations"][0]
+        self.assertEqual(entry["state"], "rolled_back")
+        self.assertTrue(entry.get("rollback_at"))
+        self.assertEqual(entry["retired_at"], entry["rollback_at"])
+
+
+class MutationCycleAttributionTests(unittest.TestCase):
+    def state(self):
+        return {
+            "self_improvement": {
+                "mutations": [
+                    {
+                        "mutation_id": "m-old",
+                        "version": 1,
+                        "state": "retired",
+                        "promoted_at": "2026-09-27T10:00:00Z",
+                        "retired_at": "2026-09-27T12:00:00Z",
+                    },
+                    {
+                        "mutation_id": "m-new",
+                        "version": 2,
+                        "state": "active",
+                        "promoted_at": "2026-09-27T12:00:00Z",
+                    },
+                ],
+            }
+        }
+
+    def receipts(self):
+        return [
+            {"cycle_id": "pre", "started_at": "2026-09-27T09:59:00Z"},
+            {"cycle_id": "old-1", "started_at": "2026-09-27T10:30:00Z"},
+            {"cycle_id": "boundary", "started_at": "2026-09-27T12:00:00Z"},
+            {"cycle_id": "new-1", "started_at": "2026-09-27T12:30:00Z"},
+        ]
+
+    def test_cycles_are_attributed_to_active_mutation_interval(self):
+        from .self_improvement import attribute_mutation_cycles
+        result = attribute_mutation_cycles(self.state(), self.receipts())
+        by_id = {
+            row["mutation_id"]: row["affected_cycle_ids"]
+            for row in result["mutations"]
+        }
+        self.assertEqual(by_id["m-old"], ["old-1"])
+        self.assertEqual(by_id["m-new"], ["boundary", "new-1"])
+
+    def test_pre_promotion_cycles_are_unattributed(self):
+        from .self_improvement import attribute_mutation_cycles
+        result = attribute_mutation_cycles(self.state(), self.receipts())
+        self.assertIn("pre", result["unattributed_cycles"])
+
+    def test_a_cycle_started_before_promotion_is_not_attributed(self):
+        from .self_improvement import attribute_mutation_cycles
+        result = attribute_mutation_cycles(
+            {
+                "self_improvement": {
+                    "mutations": [{
+                        "mutation_id": "m1",
+                        "version": 1,
+                        "promoted_at": "2026-09-27T12:00:00Z",
+                    }]
+                }
+            },
+            [{"cycle_id": "running", "started_at": "2026-09-27T11:59:59Z"}],
+        )
+        self.assertEqual(result["mutations"][0]["affected_cycle_ids"], [])
+        self.assertEqual(result["unattributed_cycles"], ["running"])
+
+
+class PromotionCostEvidenceTests(unittest.TestCase):
+    def proposal(self):
+        from .self_improvement import MutationProposal
+        return MutationProposal(
+            mutation_id="cost-m1",
+            parent_version="v1",
+            mutation_type="runtime",
+            targets=("runtime/ok.py",),
+            rationale="test",
+            failure_ids=("f1",),
+            patch="diff --git a/runtime/ok.py b/runtime/ok.py\n--- a/runtime/ok.py\n+++ b/runtime/ok.py\n@@ -1 +1 @@\n-a\n+b\n",
+            expected_effect="better",
+            counter_metrics=("cost",),
+            sample_requirement=30,
+            evaluation_window="test",
+            rollback_condition="worse",
+            created_at="2026-09-16T00:00:00Z",
+        )
+
+    def test_evaluation_carries_measured_cost(self):
+        from .measurement import MeasurementSuite
+        proposal = self.proposal()
+        suite = passing_measurements(proposal)
+        suite = MeasurementSuite(
+            proposal_digest=suite.proposal_digest,
+            measurements=suite.measurements,
+            at=suite.at,
+            cost_metrics={
+                "runtime_baseline_seconds": 10.0,
+                "runtime_candidate_seconds": 8.0,
+                "runtime_delta_seconds": -2.0,
+            },
+        )
+        verdict = evaluate_mutation(
+            proposal,
+            sandbox_report=passing_report(proposal),
+            measurement_suite=suite,
+            sample_size=40,
+            counter_metric_deltas={"cost": -0.1},
+            counter_metric_directions={"cost": "lower_is_better"},
+            sandbox_passed=True,
+            rollback_triggered=False,
+        )
+        self.assertEqual(verdict.status, "eligible")
+        self.assertEqual(verdict.cost_metrics["runtime_delta_seconds"], -2.0)
+
+    def test_hand_built_evaluation_defaults_cost_to_unknown(self):
+        evaluation = MutationEvaluation(
+            "m1", "testing", 0, None, {}, {}, False, False, False, "unknown"
+        )
+        self.assertEqual(dict(evaluation.cost_metrics), {})
+
+
+class ImprovementQueueTests(unittest.TestCase):
+    FAILURE_A = {
+        "record_id": "failure:1",
+        "payload": {
+            "failure_id": "f1",
+            "stage": "research",
+            "failure_class": "stale_data",
+            "symptom": "quote older than 24h",
+        },
+    }
+    FAILURE_B = {
+        "record_id": "failure:2",
+        "payload": {
+            "failure_id": "f2",
+            "stage": "research",
+            "failure_class": "stale_data",
+            "symptom": "quote older than 24h",
+        },
+    }
+
+    def test_single_occurrence_is_not_queued(self):
+        from .self_improvement import build_improvement_queue
+        result = build_improvement_queue([self.FAILURE_A])
+        self.assertEqual(result["count"], 0)
+
+    def test_recurrence_creates_a_bounded_queue_item(self):
+        from .self_improvement import build_improvement_queue
+        result = build_improvement_queue([self.FAILURE_A, self.FAILURE_B], limit=1)
+        self.assertEqual(result["count"], 1)
+        item = result["items"][0]
+        self.assertEqual(item["occurrences"], 2)
+        self.assertEqual(item["proposal_status"], "proposal_required")
+
+    def test_linked_proposal_is_causal_by_failure_id(self):
+        from .self_improvement import build_improvement_queue
+        proposal = {
+            "record_id": "mutation-proposal:m1",
+            "payload": {"mutation_id": "m1", "failure_ids": ["f2"]},
+        }
+        result = build_improvement_queue(
+            [self.FAILURE_A, self.FAILURE_B],
+            [proposal],
+        )
+        self.assertEqual(
+            result["items"][0]["linked_proposal_ids"],
+            ["mutation-proposal:m1"],
+        )
+        self.assertEqual(result["items"][0]["proposal_status"], "linked")
+
+    def test_queue_is_bounded_and_reports_omissions(self):
+        from .self_improvement import build_improvement_queue
+        failures = []
+        for index in range(3):
+            failures.extend([
+                {
+                    "record_id": f"failure:{index}:a",
+                    "payload": {
+                        "failure_id": f"f{index}a",
+                        "stage": f"stage{index}",
+                        "failure_class": "class",
+                        "symptom": "symptom",
+                    },
+                },
+                {
+                    "record_id": f"failure:{index}:b",
+                    "payload": {
+                        "failure_id": f"f{index}b",
+                        "stage": f"stage{index}",
+                        "failure_class": "class",
+                        "symptom": "symptom",
+                    },
+                },
+            ])
+        result = build_improvement_queue(failures, limit=2)
+        self.assertEqual(result["count"], 3)
+        self.assertEqual(len(result["items"]), 2)
+        self.assertEqual(result["not_shown"], 1)
+
+
 class FingerprintGroupsRecurrencesTests(unittest.TestCase):
     """A fingerprint must survive the occurrence that produced it.
 

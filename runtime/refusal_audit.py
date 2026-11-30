@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .audit_store import AuditJournal
+from .refusal_fingerprint import refusal_fingerprint
 
 
 def _refusal_payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -126,18 +127,26 @@ def sync_rejection_ledger(
                 f"rejection_ledger_invalid:{path.name}:{line_number}"
             )
         fingerprint = sha256[:12]
+        raw_codes = value.get("codes") or ()
         record_id = (
             f"host-input-refusal:{Path(input_name).stem}:"
             f"{fingerprint}"
         )
         if record_id in existing:
             continue
+        from .held_quantities import redact_diagnostics
+
         payload = {
             "input": input_name,
             "input_sha256_12": fingerprint,
             "candidate_id": value.get("candidate_id"),
-            "reason": _reason(value),
-            "codes": list(value.get("codes") or ()),
+            "reason": redact_diagnostics(_reason(value)),
+            "codes": redact_diagnostics(
+                list(raw_codes)
+                if not isinstance(raw_codes, (str, bytes))
+                else [raw_codes]
+            ),
+            "refusal_fingerprint": refusal_fingerprint(raw_codes),
             "at": value.get("refused_at"),
             "source": "staging_rejection_ledger",
         }

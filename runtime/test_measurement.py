@@ -1,16 +1,36 @@
+import copy
 import inspect
 import pathlib
 import subprocess
 import tempfile
 import unittest
+from functools import lru_cache
+
+import pytest
 
 from .measurement import (INVESTMENT_RETURN, RESEARCH_TOOL, Task, default_tasks,
                           domain_delta,
                           investment_claim_support, load_tasks, measure_candidate,
                           measurement_tampering_suspected,
-                          verify_measurement_suite)
+                          measured_cost_summary, verify_measurement_suite)
 from .sandbox import SandboxError
 from .self_improvement import MutationProposal, evaluate_mutation
+
+
+pytestmark = pytest.mark.usefixtures("cached_head_export")
+
+
+@lru_cache(maxsize=1)
+def _committed_measurement_suite():
+    """Run the same real-data proposal once; callers receive private copies."""
+    header = '"""Which strategy families the host has actually used, and which it has not.'
+    patch = ("diff --git a/runtime/strategy_coverage.py b/runtime/strategy_coverage.py\n"
+             "--- a/runtime/strategy_coverage.py\n+++ b/runtime/strategy_coverage.py\n"
+             "@@ -1 +1,2 @@\n+# candidate marker\n " + header + "\n")
+    candidate = proposal(patch, targets=("runtime/strategy_coverage.py",))
+    return measure_candidate(
+        candidate, repo_root=pathlib.Path(__file__).resolve().parent.parent,
+    )
 
 
 IMPROVE = ("diff --git a/runtime/metric.py b/runtime/metric.py\n--- a/runtime/metric.py\n"
@@ -299,28 +319,43 @@ class TheCommittedSuiteIsFixedTests(unittest.TestCase):
         Runs against THIS repository, so the patch has to be one that really
         applies here rather than to a scratch fixture.
         """
-        header = '"""Which strategy families the host has actually used, and which it has not.'
-        patch = ("diff --git a/runtime/strategy_coverage.py b/runtime/strategy_coverage.py\n"
-                 "--- a/runtime/strategy_coverage.py\n+++ b/runtime/strategy_coverage.py\n"
-                 "@@ -1 +1,2 @@\n+# candidate marker\n " + header + "\n")
-        candidate = proposal(patch, targets=("runtime/strategy_coverage.py",))
-        suite = measure_candidate(candidate, repo_root=self.repo())
+        suite = copy.deepcopy(_committed_measurement_suite())
         self.assertEqual({m.task_id for m in suite.measurements},
                          {t.task_id for t in default_tasks()})
 
     def test_the_default_suite_produces_usable_measurements_here(self):
         """A corpus that cannot run against its own repository is decoration."""
-        header = '"""Which strategy families the host has actually used, and which it has not.'
-        patch = ("diff --git a/runtime/strategy_coverage.py b/runtime/strategy_coverage.py\n"
-                 "--- a/runtime/strategy_coverage.py\n+++ b/runtime/strategy_coverage.py\n"
-                 "@@ -1 +1,2 @@\n+# candidate marker\n " + header + "\n")
-        candidate = proposal(patch, targets=("runtime/strategy_coverage.py",))
-        suite = measure_candidate(candidate, repo_root=self.repo())
+        suite = copy.deepcopy(_committed_measurement_suite())
         self.assertTrue(all(m.usable for m in suite.measurements),
                         [(m.task_id, m.reason) for m in suite.measurements])
 
-    def repo(self):
-        return pathlib.Path(__file__).resolve().parent.parent
+
+class MeasuredCostTests(unittest.TestCase):
+    def test_missing_runtime_cost_is_unknown(self):
+        from .measurement import MeasurementSuite
+        suite = MeasurementSuite(
+            proposal_digest="d",
+            measurements=(),
+            at="2026-09-16T00:00:00Z",
+        )
+        result = measured_cost_summary(suite)
+        self.assertEqual(result["status"], "unknown")
+
+    def test_runtime_cost_is_reported_when_measured(self):
+        from .measurement import MeasurementSuite
+        suite = MeasurementSuite(
+            proposal_digest="d",
+            measurements=(),
+            at="2026-09-16T00:00:00Z",
+            cost_metrics={
+                "runtime_baseline_seconds": 10.0,
+                "runtime_candidate_seconds": 8.0,
+                "runtime_delta_seconds": -2.0,
+            },
+        )
+        result = measured_cost_summary(suite)
+        self.assertEqual(result["status"], "measured")
+        self.assertEqual(result["metrics"]["runtime_delta_seconds"], -2.0)
 
 
 class HoldoutCatchesSelfMeasurementTests(MeasurementTestCase):

@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 
 from .audit_store import AuditJournal
@@ -58,9 +60,8 @@ class AdversarialDisputeTests(unittest.TestCase):
         data = valid_input()
         data["cycle_id"] = "cycle-dispute"
         data["adversarial_disputes"] = [dispute()]
-        journal = AuditJournal("/tmp/test-research-value-dispute.jsonl")
-        if journal.path.exists():
-            journal.path.unlink()
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        journal = AuditJournal(Path(directory) / "research-value-dispute.jsonl")
         for stage in ("adversarial", "governance_review", "decision"):
             journal.append(
                 record_id=f"cycle-stage:cycle-dispute:{stage}",
@@ -90,7 +91,6 @@ class AdversarialDisputeTests(unittest.TestCase):
             "single_host_role_execution",
         )
         self.assertTrue(journal.validate()["valid"])
-        journal.path.unlink()
 
 
 class ResearchValueCensusTests(unittest.TestCase):

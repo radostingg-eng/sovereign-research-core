@@ -132,6 +132,31 @@ def covered_data():
     }
 
 
+def attested_call(call_id, action, result):
+    return {
+        "tool_call_id": call_id,
+        "kind": "connector_lookup",
+        "tool": "Test Connector",
+        "call": {"action": action, "arguments": {}},
+        "result": result,
+        "provenance": {
+            "result_origin": "host_attestation",
+            "observed_at": "2026-09-19T04:00:00Z",
+            "source_refs": [],
+            "capture": {
+                "schema_version": 1,
+                "representation": "host_attestation_response",
+                "redactions": [],
+            },
+            "web_sources": [],
+        },
+    }
+
+
+def attested_wrapper(producer, evidence_call):
+    return {"producer": producer, "projection": None, "call": evidence_call}
+
+
 class EvidenceCoverageTests(unittest.TestCase):
     now = datetime(2026, 9, 19, 4, 5, tzinfo=timezone.utc)
 
@@ -259,6 +284,114 @@ class EvidenceCoverageTests(unittest.TestCase):
 
         self.assertNotIn(
             "tool_call_id_conflict:portfolio",
+            errors,
+        )
+
+
+class AttestedEvidenceCoverageTests(unittest.TestCase):
+    """#416: value-free host_attestation evidence_calls rows. The required
+    portfolio targets become /snapshot/positions + /snapshot/cash_pct (never
+    net_liquidation_value/cash), and the snapshot must equal the
+    attestation's own value exactly -- the same "exact cycle projection"
+    discipline this module enforces for the raw connector_response form,
+    just without a projection to walk."""
+
+    now = datetime(2026, 9, 19, 4, 5, tzinfo=timezone.utc)
+
+    def attested_data(self):
+        data = covered_data()
+        data["snapshot"] = {
+            "cash_pct": 100.0,
+            "position_count": 0,
+            "positions": [],
+            "open_orders": [],
+            "order_instructions": [],
+        }
+        data["evidence_calls"][0] = attested_wrapper(
+            "portfolio",
+            attested_call("portfolio", "get_portfolio", {
+                "attestation_schema_version": 1,
+                "position_count": 0,
+                "cash_pct": 100.0,
+                "positions": [],
+            }),
+        )
+        data["evidence_calls"][2] = attested_wrapper(
+            "account_orders",
+            attested_call("orders", "get_account_orders", {
+                "attestation_schema_version": 1,
+                "orders": [],
+            }),
+        )
+        return data
+
+    def test_attested_portfolio_and_orders_are_fully_covered(self):
+        data = self.attested_data()
+        self.assertEqual(
+            validate_evidence_coverage(data, validation_now=self.now),
+            [],
+        )
+
+    def test_a_conflicting_snapshot_is_refused(self):
+        data = self.attested_data()
+        data["snapshot"]["cash_pct"] = 50.0
+        self.assertIn(
+            "account_attestation_invalid:portfolio:snapshot_conflict",
+            validate_evidence_coverage(data, validation_now=self.now),
+        )
+
+    def test_a_raw_nlv_alongside_an_attested_portfolio_is_refused(self):
+        data = self.attested_data()
+        data["snapshot"]["net_liquidation_value"] = 1000.0
+        errors = validate_evidence_coverage(data, validation_now=self.now)
+        self.assertTrue(any(
+            "raw_value_present:net_liquidation_value" in error
+            for error in errors
+        ))
+
+    def test_mixed_raw_and_attested_portfolio_is_refused(self):
+        data = self.attested_data()
+        data["evidence_calls"].append(wrapper(
+            "portfolio",
+            call("portfolio-raw", "get_portfolio", {
+                "net_liquidation_value": 1000.0,
+            }),
+            [(
+                "/net_liquidation_value",
+                "/snapshot/net_liquidation_value",
+            )],
+        ))
+        errors = validate_evidence_coverage(data, validation_now=self.now)
+        self.assertIn(
+            "account_attestation_invalid:portfolio:mixed_origin",
+            errors,
+        )
+
+    def test_a_forbidden_key_is_refused(self):
+        data = self.attested_data()
+        data["evidence_calls"][0]["call"]["result"]["net_liquidation_value"] = (
+            1000.0
+        )
+        errors = validate_evidence_coverage(data, validation_now=self.now)
+        self.assertTrue(any(
+            error.startswith(
+                "account_attestation_invalid:portfolio:forbidden_key:"
+            )
+            for error in errors
+        ))
+
+    def test_an_explicit_projection_on_an_attested_row_is_refused(self):
+        data = self.attested_data()
+        data["evidence_calls"][0]["projection"] = {
+            "extractor": "json_pointer_v1",
+            "bindings": [{
+                "source_path": "/cash_pct",
+                "target_path": "/snapshot/cash_pct",
+            }],
+        }
+        errors = validate_evidence_coverage(data, validation_now=self.now)
+        self.assertIn(
+            "evidence_call_invalid:0:host_attestation_projection",
             errors,
         )
 

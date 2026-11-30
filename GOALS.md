@@ -104,4 +104,123 @@ must consider sample count and coverage before drawing a lesson.
 The runtime supports one open, controllable, machine-gradable goal, append-only
 progress observations, evidence-backed terminal closure, and derived
 closed-goal attribution. No attribution block can prescribe a strategy or
-portfolio action.
+portfolio action. For cycles after 2026-10-31 the next section replaces the
+one-goal limit and host grading.
+
+## Mac-graded self-set goals (cycles after 2026-10-31T00:00:00Z)
+
+`runtime/self_set_goals.py` (`SELF_SET_GOALS_EFFECTIVE_AT`, keyed on the
+cycle's own `as_of`; earlier cycles keep the rules above byte for byte).
+The host proposes goals; the Mac measures and grades them from the journal,
+code the host cannot edit.
+
+- **Open goals:** none required, at most 3. NEXT_RUN duty `goal_setting` is
+  an invitation: `optional` whatever the open count, never due (operator
+  2026-10-28: "it should suggest when it can suggest, not out of thin
+  air"), and lists one progress line per open goal. Set a goal only when it
+  would change what runs do. One cycle may create several goals; a create
+  past the cap is dropped (`open_goal_cap`).
+- **Allowlist:** `success_metric` must be a key of
+  `self_set_goals.METRICS` that has counters: `forecast_brier_skill`
+  (calibration, `metric_type: mixed`), `forecasts_resolved`,
+  `new_names_opened` (discovery) and `instructions_staged` (book).
+  `direction` and `metric_type` must equal the metric's. Any other create is
+  dropped with `goal_creation_invalid:<i>:metric_not_allowlisted`. FEEDBACK
+  `goals.mac_grading.metrics` is the menu, merit first, with `last_7_days`
+  and `last_28_days` values: it never offers the volume metrics
+  `new_names_opened` and `instructions_staged` (`OFF_MENU`), which stay
+  admitted and graded for a goal that names one until a dated cutover
+  removes them.
+- **New fields:** `counter_metric` (one of that metric's counters:
+  `names_left_new`, `instructions_deleted`, `rule_checks_flagged`,
+  `forecast_outcomes_invalidated` or `forecast_brier_skill`),
+  finite `counter_limit`, `falsified_if` (at most 500 characters), optional
+  `supersedes`. The deadline is 7 to 28 days after `created_at`. Baseline,
+  partial and success targets keep the strict directional order above.
+- **Immutable:** no host progress or close row for a Mac-graded goal
+  (`mac_graded_goal`, dropped). A create naming `supersedes` (an open goal)
+  records `goal:<old>:superseded:<cycle_id>`; the old goal leaves the open
+  count but is still graded at its own deadline.
+- **Window:** journal records appended after the goal's own creation record
+  (`goal:<goal_id>`) and at or before the end (now for progress, the
+  deadline for grading). `mac_baseline` is the same metric over the equally
+  long window before it.
+- **Grading:** each executor pass, at or after the deadline, the Mac appends
+  `goal:<goal_id>:closed:mac-grade` (`agent: runtime-goal-grader`,
+  `closure_basis: mac_measurement`) with `observed_value`, counter value and
+  limit, `counter_breached`, `metric_terminal_status` and `terminal_status`:
+  met, partially_met or missed from the immutable targets; missed when no
+  value is measurable or the counter is breached (above the limit for a
+  lower_is_better counter, below it for a higher_is_better one). Never
+  invalidated. An existing grade is never rewritten.
+- **Progress:** FEEDBACK `goals.mac_grading.goals` (value, target, counter,
+  `projected_status`, `mac_baseline`, deadline, `falsified_if`) and
+  `recent_grades`. The host reports each open goal on its chat reply's
+  goals line.
+
+## Host wire format (`goal_observations`)
+
+Moved here from the standing prompt's Part B (#416 trim); the runtime
+(`validate_goal_observations`) enforces it and FEEDBACK admission warnings
+name the fix. Goals are optional and best-effort. Read
+`FEEDBACK.json.goals` before proposing: one open goal is allowed and a
+second goal is refused (until the Mac-graded section above takes over for
+cycles after 2026-10-31).
+
+Every `goal_observations` entry is an object with exactly one supported
+`mode`: `create`, `progress` or `close`. Omitted, blank, legacy `grade` and
+invented modes are refused.
+
+- **Create** (at most one row): `"mode": "create"` and a `goal` with
+  `goal_id`, `created_at` exactly equal to this cycle's `as_of`, host-authored
+  `category`, controllable `statement`, future timezone-qualified `deadline`,
+  `success_metric`, finite `success_target`, `partial_target`,
+  `evaluation_rubric`, `metric_type: "controllable"`, a known finite
+  `baseline`, `direction: "higher_is_better" | "lower_is_better"` and
+  current-cycle `caused_by`. Create a goal only when the agenda reveals a
+  measurable gap worth closing. Numeric values are host judgments, not
+  runtime thresholds. Do not create activity goals, duplicate an open goal,
+  use `unknown` as a baseline, reuse a prior `goal_id`, or break the strict
+  directional order of `baseline`, `partial_target` and `success_target`.
+- **Progress** (at most one row per cycle): `"mode": "progress"`, the existing
+  `goal_id`, `observed_at` exactly equal to this cycle's `as_of`, finite
+  `observed_value`, an `assessment`, current-cycle `evidence` rows
+  (`evidence_id`, `source`, `finding`) and `caused_by`. Never repeat or
+  rewrite the goal snapshot or send status, grade, result, outcome, verdict,
+  score or final fields. Reaching the target does not close the goal, and an
+  expired goal stays open until terminal evidence resolves it.
+- **Close** (at or after the deadline): `"mode": "close"`, the existing
+  `goal_id`, cycle-matching `observed_at`, `closure_basis: "measurement"`,
+  finite `observed_value`, current-cycle `evidence` and `caused_by`, and
+  `analysis` with `causal_summary`, `worked`, `failed`, `counterfactual` and
+  `next_change`. `analysis.worked` and `analysis.failed` are JSON lists, not
+  prose strings. `caused_by` cites actual current-cycle `stage:<id>` or
+  `finding:<id>` records; `goal_review` is not a canonical stage. Use
+  `closure_basis: "invalidated"` only when the premise became ungradable or
+  irrelevant: omit `observed_value`, add a non-empty `invalidation_reason`
+  and keep the same evidence and causal analysis. Poor progress is not
+  invalidation. The runtime computes met, partially_met or missed from the
+  immutable targets; one cycle cannot both progress and close a goal, and
+  closing creates no replacement.
+- **Deadline misses are misses (N10).** A goal's own falsifier is its
+  deadline passing short of target, so invalidation counts only when it is
+  observed strictly before the deadline. For cycles after
+  `2026-10-30T00:00:00Z` (`runtime/miss_scoring_cutover.py`) a close that
+  declares `invalidated` at or after the deadline is still kept, but the
+  runtime records `terminal_status: "missed"` with
+  `invalidation_declined: "invalidation_after_deadline"` and warns
+  `goal_invalidation_after_deadline`. Earlier records are never rewritten;
+  FEEDBACK `goals.recent_closed[].scored_terminal_status` reads them the
+  same way (the 2026-10-09 close of `goal-20260918-live-goal-lifecycle`
+  reads as missed).
+- **Re-grades are append-only records (N10).** A `goal_regrade` journal
+  record (`runtime.governance.append_goal_regrade`) corrects the terminal
+  status of a closed goal without rewriting its close: it names the closing
+  record (`regrades_record_id`, also its cause), `from_status`, the new
+  `terminal_status`, a reason and `regraded_at`. Goal summaries and
+  attribution read the latest re-grade of the current close
+  (`latest_goal_regrades`): `terminal_status` is the re-grade and
+  `original_terminal_status` the recorded close.
+
+A learning-stage disposition cites goal artifacts as `goal:<goal_id>`
+(creation), `goal:<goal_id>:progress` or `goal:<goal_id>:closed`.

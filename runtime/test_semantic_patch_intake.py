@@ -6,8 +6,11 @@ import unittest
 from pathlib import Path
 
 from .host_input_validator import decode_json
-from .staged_intake import process_staging
-from .test_semantic_candidate import semantic_candidate
+from .staged_intake import (
+    StagingIntakeInfrastructureError,
+    process_staging,
+)
+from .test_semantic_candidate import attested_semantic_candidate
 
 
 class SemanticPatchIntakeTests(unittest.TestCase):
@@ -25,9 +28,9 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         )
 
     def _refused_base(self):
-        value = semantic_candidate()
+        value = attested_semantic_candidate()
         observations = value["stage_outputs"]["adversarial"].pop(
-            "observations"
+            "status"
         )
         path = self.staging / "cycle-semantic.semantic.json"
         path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
@@ -45,7 +48,7 @@ class SemanticPatchIntakeTests(unittest.TestCase):
             "output_filename": "cycle-semantic-fixed.semantic.json",
             "operations": [{
                 "op": "add",
-                "path": "/stage_outputs/adversarial/observations",
+                "path": "/stage_outputs/adversarial/status",
                 "value": observations,
                 "array_guards": [],
             }],
@@ -53,6 +56,73 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         path = self.staging / "cycle-semantic-fix.semantic-patch.json"
         path.write_text(json.dumps(patch, indent=2), encoding="utf-8")
         return path
+
+    def _refused_base_with_slot(self, expected_slot):
+        value = attested_semantic_candidate()
+        value["cycle_id"] = "cycle-v120"
+        value["schedule_context"] = {
+            "schema_version": 1,
+            "task_id": "Sovereign Research IBKR hourly v2",
+            "platform_run_id": value["cycle_id"],
+            "expected_slot": expected_slot,
+            "started_at": expected_slot,
+            "source_observed_at": expected_slot,
+            "trigger": "scheduled",
+            "intervention": "none",
+        }
+        value["stage_outputs"]["adversarial"].pop("status")
+        path = self.staging / "cycle-v120.semantic.json"
+        path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+        self.assertEqual(promoted, [])
+        self.assertEqual(len(refused), 1)
+        return refused[0]
+
+    def test_erased_invalid_patch_scopes_to_base_slot_and_marks_not_retained(
+        self,
+    ):
+        """v2r122-style bug: a patch refused before materialization (bytes
+        erased) must scope repair to the base candidate's own slot and tell
+        the host its failed patch bytes are gone but not required."""
+        refusal = self._refused_base_with_slot("2026-09-26T16:57:00+00:00")
+        patch = {
+            "schema_version": 2,
+            "base_candidate_id": refusal["candidate_id"],
+            "output_filename": "not a safe filename",
+            "operations": [],
+        }
+        path = self.staging / "cycle-v122.semantic-patch.json"
+        path.write_text(json.dumps(patch), encoding="utf-8")
+
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+
+        self.assertEqual(promoted, [])
+        self.assertTrue(refused[0]["erased"])
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text()
+        )
+        contract = feedback["retry_contract"]
+        self.assertEqual(
+            contract["refused_slot"], "2026-09-26T16:57:00+00:00",
+        )
+        self.assertIn("Same-slot only", contract["instruction"])
+        self.assertIn(
+            "retry_contract.refused_slot (2026-09-26T16:57:00+00:00)",
+            contract["instruction"],
+        )
+        self.assertFalse(contract["failed_patch_retained"])
+        self.assertNotIn("failed_patch_path", contract)
+        self.assertIn(
+            "refused patch bytes are not retained", contract["instruction"],
+        )
+        self.assertIn(
+            "author a new patch against refused_source",
+            contract["instruction"],
+        )
 
     def test_retry_contract_precedes_large_history_after_write_and_refresh(
         self,
@@ -88,53 +158,53 @@ class SemanticPatchIntakeTests(unittest.TestCase):
             refreshed["retry_contract"]["corrects_candidate_id"],
             refusal["candidate_id"],
         )
-        self.assertEqual(
-            len(refreshed["refusal_recurrence"]["large_history"]),
-            100000,
-        )
+        # Refresh recomputes the bounded recurrence from the rejection
+        # ledger instead of republishing whatever history it found.
+        self.assertNotIn("large_history", refreshed["refusal_recurrence"])
+        self.assertIn("counts_by_code", refreshed["refusal_recurrence"])
+        self.assertLess(len(refreshed_text), 100000)
         self.assertIn("Read retry_contract", refreshed["read_this_first"])
 
-    def test_string_web_source_refusal_explains_exact_repair_without_guessing(
-        self,
-    ):
-        value = semantic_candidate()
+    def test_string_web_source_is_dropped_with_a_warning_not_refused(self):
+        # Best-effort since 2026-10-14: a malformed research web source is
+        # dropped and named in the staging warnings; the cycle promotes.
+        value = attested_semantic_candidate()
         value["research"][0]["tool_calls"][0]["web_sources"] = [
             "https://example.invalid/research"
         ]
         path = self.staging / "cycle-semantic.semantic.json"
-        source = (json.dumps(value, indent=2) + "\n").encode()
-        path.write_bytes(source)
+        path.write_bytes((json.dumps(value, indent=2) + "\n").encode())
 
         promoted, refused = process_staging(
             self.staging, self.inputs, records=[]
         )
 
-        self.assertEqual(promoted, [])
-        self.assertEqual(len(refused), 1)
+        self.assertEqual(refused, [])
+        self.assertEqual(promoted, ["cycle-semantic.json"])
+        canonical = json.loads(
+            (self.inputs / "cycle-semantic.json").read_text()
+        )
+        call = canonical["research"][0]["tool_calls"][0]
+        self.assertEqual(call["provenance"]["web_sources"], [])
+        warning = (
+            "semantic_best_effort_dropped:semantic_web_source_object|"
+            "/research/0/tool_calls/0/web_sources/0"
+        )
         self.assertIn(
-            "semantic_web_source_object|"
-            "/research/0/tool_calls/0/web_sources/0|",
-            refused[0]["reason"],
+            warning, canonical["staging_admission"]["quality_warnings"],
         )
-        self.assertEqual(
-            (self.staging / "rejected" / refused[0]["archive"]).read_bytes(),
-            source,
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        self.assertIn(
+            warning,
+            feedback["staging_intake"]["promoted_with_warnings"][0][
+                "quality_warnings"
+            ],
         )
-        feedback = json.loads(
-            (self.staging / "FEEDBACK.json").read_text()
-        )
-        self.assertEqual(
-            feedback["retry_contract"]["targets"][0]["json_pointer"],
-            "/research/0/tool_calls/0/web_sources/0",
-        )
-        explanation = feedback["refused"][0]["what_to_fix"][0]
-        self.assertIn("published_at", explanation["fix"])
-        self.assertIn("Do not invent", explanation["fix"])
 
     def test_selected_specialist_without_output_requires_real_host_stage(
         self,
     ):
-        value = semantic_candidate()
+        value = attested_semantic_candidate()
         selected = next(
             row["candidate_id"]
             for row in value["research_agenda"]["candidates"]
@@ -169,6 +239,180 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         self.assertIn("observations", fix)
         self.assertIn("Do not invent", fix)
 
+    def test_v2_patch_with_empty_lexical_edits_promotes(self):
+        # Shape the host actually staged for v2r91/v2r92/v2r95 (#417).
+        refusal, observations = self._refused_base()
+        raw_patch = self._patch(refusal, observations)
+        patch = json.loads(raw_patch.read_text(encoding="utf-8"))
+        patch = {
+            "schema_version": 2,
+            "base_candidate_id": patch["base_candidate_id"],
+            "output_filename": patch["output_filename"],
+            "lexical_edits": [],
+            "operations": patch["operations"],
+        }
+        raw_patch.write_text(json.dumps(patch, indent=2), encoding="utf-8")
+
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+
+        self.assertEqual(refused, [])
+        self.assertEqual(promoted, ["cycle-semantic-fixed.json"])
+
+    def test_retry_contract_leads_with_patch_not_full_rewrite(self):
+        self._refused_base()
+        contract = json.loads(
+            (self.staging / "FEEDBACK.json").read_text()
+        )["retry_contract"]
+        self.assertIn("semantic_patch", contract)
+        self.assertNotIn(
+            "lexical_edits_if_malformed", contract["semantic_patch"]
+        )
+        self.assertTrue(contract["instruction"].startswith(
+            "Preferred: stage only a small v2 semantic patch"
+        ))
+        self.assertIn("Omit lexical_edits unless", contract["instruction"])
+        self.assertEqual(
+            contract["semantic_patch"]["operations"],
+            ["add", "replace", "remove"],
+        )
+        self.assertEqual(
+            contract["semantic_patch"]["allowed_operation_kinds"],
+            ["add", "replace", "remove"],
+        )
+        self.assertIn(
+            "array of objects matching example_path",
+            contract["semantic_patch"]["operations_shape"],
+        )
+        self.assertIn(
+            "each object's op must be in allowed_operation_kinds",
+            contract["semantic_patch"]["operations_shape"],
+        )
+        example = json.loads(
+            (Path(__file__).resolve().parents[1]
+             / "schemas/host_semantic_patch_v2.example.json").read_text()
+        )
+        self.assertNotIn("lexical_edits", example)
+
+    def test_schema_header_correction_uses_full_source_and_preserves_lineage(self):
+        value = attested_semantic_candidate()
+        value["semantic_input_schema_version"] = 4
+        value["schedule_context"] = {
+            "schema_version": 1,
+            "task_id": "Sovereign Research IBKR hourly v2",
+            "platform_run_id": value["cycle_id"],
+            "expected_slot": value["as_of"],
+            "started_at": value["as_of"],
+            "source_observed_at": value["as_of"],
+            "trigger": "scheduled",
+            "intervention": "none",
+        }
+        source = (json.dumps(value, indent=2) + "\n").encode()
+        (self.staging / "cycle-semantic.semantic.json").write_bytes(source)
+
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+
+        self.assertEqual(promoted, [])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("semantic_schema_version", refused[0]["reason"])
+        archive = self.staging / "rejected" / refused[0]["archive"]
+        self.assertEqual(archive.read_bytes(), source)
+        feedback = json.loads((self.staging / "FEEDBACK.json").read_text())
+        contract = feedback["retry_contract"]
+        self.assertNotIn("semantic_patch", contract)
+        self.assertFalse(contract["refused_source"]["semantic_patch_supported"])
+        self.assertEqual(
+            contract["refused_source"]["sha256"],
+            hashlib.sha256(source).hexdigest(),
+        )
+        self.assertEqual(
+            contract["corrects_candidate_id"], refused[0]["candidate_id"]
+        )
+        self.assertIn("/semantic_input_schema_version", contract["must_change_paths"])
+        self.assertIn("complete semantic source", contract["instruction"])
+        self.assertIn("schema version 1", contract["instruction"])
+        self.assertNotIn("Preferred: stage only", contract["instruction"])
+        self.assertIn("Same-slot only", contract["instruction"])
+
+        corrected = decode_json(source.decode())
+        corrected["semantic_input_schema_version"] = 1
+        corrected["corrects_candidate_id"] = contract["corrects_candidate_id"]
+        (self.staging / "cycle-semantic-fixed.semantic.json").write_text(
+            json.dumps(corrected, indent=2) + "\n", encoding="utf-8"
+        )
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+        self.assertEqual(refused, [])
+        self.assertEqual(promoted, ["cycle-semantic-fixed.json"])
+        self.assertEqual(archive.read_bytes(), source)
+        accepted = [
+            path for path in (self.staging / "accepted_sources").glob(
+                "cycle-semantic-fixed.semantic-*.json"
+            ) if not path.name.endswith(".build.json")
+        ]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(decode_json(accepted[0].read_text()), corrected)
+        self.assertEqual(
+            decode_json((self.inputs / promoted[0]).read_text())[
+                "corrects_candidate_id"
+            ],
+            contract["corrects_candidate_id"],
+        )
+
+    def test_erased_schema_patch_does_not_recommend_another_impossible_patch(self):
+        value = attested_semantic_candidate()
+        value["semantic_input_schema_version"] = 4
+        (self.staging / "cycle-semantic.semantic.json").write_text(
+            json.dumps(value, indent=2) + "\n", encoding="utf-8"
+        )
+        _, refused = process_staging(self.staging, self.inputs, records=[])
+        source_refusal = refused[0]
+        patch_path = self._patch(source_refusal, [])
+        patch = json.loads(patch_path.read_text())
+        patch["operations"] = [{
+            "op": "replace", "path": "/semantic_input_schema_version",
+            "expected": 4, "value": 1, "array_guards": [],
+        }]
+        patch_path.write_text(json.dumps(patch), encoding="utf-8")
+
+        promoted, refused = process_staging(self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, [])
+        self.assertIn("base_schema", refused[0]["reason"])
+        contract = json.loads(
+            (self.staging / "FEEDBACK.json").read_text()
+        )["retry_contract"]
+        self.assertNotIn("semantic_patch", contract)
+        self.assertFalse(contract["failed_patch_retained"])
+        self.assertEqual(
+            contract["corrects_candidate_id"], source_refusal["candidate_id"]
+        )
+        self.assertIn("complete semantic source", contract["instruction"])
+        self.assertNotIn("author a new patch", contract["instruction"])
+
+    def test_omitted_header_on_refused_source_also_requires_full_copy(self):
+        value = attested_semantic_candidate()
+        value.pop("semantic_input_schema_version")
+        value["stage_outputs"]["adversarial"].pop("status")
+        (self.staging / "cycle-semantic.semantic.json").write_text(
+            json.dumps(value, indent=2) + "\n", encoding="utf-8"
+        )
+
+        promoted, refused = process_staging(self.staging, self.inputs, records=[])
+
+        self.assertEqual(promoted, [])
+        self.assertIn("semantic_stage_field_missing", refused[0]["reason"])
+        contract = json.loads(
+            (self.staging / "FEEDBACK.json").read_text()
+        )["retry_contract"]
+        self.assertNotIn("semantic_patch", contract)
+        self.assertIn("complete semantic source", contract["instruction"])
+        self.assertIn("schema version 1", contract["instruction"])
+
     def test_accepted_source_is_full_and_patch_provenance_is_separate(self):
         refusal, observations = self._refused_base()
         raw_patch = self._patch(refusal, observations)
@@ -193,7 +437,7 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         full = decode_json(accepted[0].read_text(encoding="utf-8"))
         self.assertEqual(full["corrects_candidate_id"], refusal["candidate_id"])
         self.assertEqual(
-            full["stage_outputs"]["adversarial"]["observations"],
+            full["stage_outputs"]["adversarial"]["status"],
             observations,
         )
         self.assertIn("evidence_calls", full)
@@ -222,8 +466,9 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         self.assertEqual(
             refused[0]["input"], "cycle-semantic-fixed.semantic.json"
         )
+        # The patched-in stage status is not a valid status (strict).
         self.assertIn(
-            "cognitive_stage_output_not_list", refused[0]["reason"]
+            "cognitive_stage_status_invalid", refused[0]["reason"]
         )
         ledger = [
             json.loads(line) for line in (
@@ -285,10 +530,70 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         self.assertIn("pre-image", explanation["fix"])
         self.assertNotIn("runtime defect", explanation["means"])
 
+    def test_correction_after_erased_patch_skips_absent_archive(self):
+        refusal, observations = self._refused_base()
+        patch = self._patch(refusal, observations)
+        document = json.loads(patch.read_text(encoding="utf-8"))
+        document["operations"][0]["path"] = (
+            "/stage_outputs/missing/observations"
+        )
+        patch.write_text(json.dumps(document), encoding="utf-8")
+        promoted, erased = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+        self.assertEqual(promoted, [])
+        self.assertTrue(erased[0]["erased"])
+        ledger = [
+            json.loads(line)
+            for line in (
+                self.staging / "rejected" / "REJECTIONS.jsonl"
+            ).read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertIsNone(ledger[-1]["archive"])
+
+        corrected = attested_semantic_candidate()
+        corrected["corrects_candidate_id"] = erased[0]["candidate_id"]
+        path = self.staging / "cycle-after-erased.semantic.json"
+        path.write_text(json.dumps(corrected), encoding="utf-8")
+
+        promoted, refused = process_staging(
+            self.staging, self.inputs, records=[]
+        )
+
+        self.assertEqual(refused, [])
+        self.assertEqual(promoted, ["cycle-after-erased.json"])
+        self.assertTrue((self.inputs / promoted[0]).is_file())
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(feedback["staging_intake"]["infrastructure_failures"], [])
+
+    def test_missing_real_archive_is_still_infrastructure_failure(self):
+        refusal, _observations = self._refused_base()
+        (self.staging / "rejected" / refusal["archive"]).unlink()
+        corrected = attested_semantic_candidate()
+        corrected["corrects_candidate_id"] = refusal["candidate_id"]
+        path = self.staging / "cycle-after-lost-archive.semantic.json"
+        path.write_text(json.dumps(corrected), encoding="utf-8")
+
+        with self.assertRaises(StagingIntakeInfrastructureError):
+            process_staging(self.staging, self.inputs, records=[])
+
+        self.assertFalse(
+            (self.inputs / "cycle-after-lost-archive.json").exists()
+        )
+        feedback = json.loads(
+            (self.staging / "FEEDBACK.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            feedback["staging_intake"]["infrastructure_failures"][0]["input"],
+            path.name,
+        )
+
     def test_malformed_base_needs_lexical_and_semantic_correction(self):
-        value = semantic_candidate()
+        value = attested_semantic_candidate()
         observations = value["stage_outputs"]["adversarial"].pop(
-            "observations"
+            "status"
         )
         raw = (json.dumps(value, indent=2) + "\n").encode()
         for offset in range(16, len(raw) - 16):
@@ -358,7 +663,7 @@ class SemanticPatchIntakeTests(unittest.TestCase):
         self.assertEqual(promoted, ["cycle-semantic-fixed.json"])
 
     def test_six_trailing_commas_need_six_hash_bound_edits(self):
-        source = (json.dumps(semantic_candidate(), indent=2) + "\n").encode()
+        source = (json.dumps(attested_semantic_candidate(), indent=2) + "\n").encode()
         start = source.index(b'"evidence_calls": [')
         end = source.index(b"\n  ],", start)
         positions = [

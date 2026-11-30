@@ -62,6 +62,13 @@ class PromotionGateFailClosedTests(unittest.TestCase):
         self.assertEqual(r.status, "blocked")
         self.assertEqual(r.reason, "non_finite_counter_measurements")
 
+    def test_boolean_measurements_are_blocked(self):
+        r = evaluate_variant(
+            **self.ok(baseline=[False] * 30, variant=[True] * 30)
+        )
+        self.assertEqual(r.status, "blocked")
+        self.assertEqual(r.reason, "non_finite_primary_measurements")
+
     def test_exactly_zero_gain_does_not_promote(self):
         # The test was `primary < min_primary_delta` with a 0.0 default,
         # so a change measured to do nothing was promoted.

@@ -33,10 +33,17 @@ def _dispositions():
 
 
 def valid_input():
-    return upgrade_tool_calls_to_v4(add_market_scout(post_effective_full_cycle(
+    data = upgrade_tool_calls_to_v4(add_market_scout(post_effective_full_cycle(
         host_input_schema_version=3,
         learning_stage_dispositions=_dispositions(),
     )))
+    data["decision"]["change_conditions"] = [{
+        "id": "reconsider",
+        "condition": "New evidence changes the research premise.",
+        "observation_rule": "Compare the next verified research result.",
+        "evidence": ["stage:research_director"],
+    }]
+    return data
 
 
 def agenda(data):
@@ -66,12 +73,12 @@ def open_opportunity_records():
 def two_open_opportunity_records():
     records = open_opportunity_records()
     second_identity = identity(
-        instrument="MSFT",
+        instrument="QZXX",
         thesis_key="cloud-capex-cash-flow",
     )
     payload = event(
-        event_id="msft-new",
-        opportunity_id="msft-capex",
+        event_id="qzxx-new",
+        opportunity_id="qzxx-capex",
         to_state="researching",
         cycle_id="cycle-prior",
         observed_at="2026-09-17T21:00:00Z",
@@ -83,7 +90,7 @@ def two_open_opportunity_records():
     )
     payload["identity_fingerprint"] = identity_fingerprint(second_identity)
     records.append({
-        "record_id": "opportunity-event:msft-new",
+        "record_id": "opportunity-event:qzxx-new",
         "record_type": "opportunity_event",
         "created_at": "2026-09-17T21:00:00Z",
         "payload": payload,
@@ -187,7 +194,7 @@ class ResearchAllocationValidationTests(unittest.TestCase):
     def test_primary_category_has_documented_link_precedence(self):
         candidate = {
             "opportunity_id": "opportunity-one",
-            "portfolio_risk_ref": "portfolio:msft",
+            "portfolio_risk_ref": "portfolio:qzxx",
             "follow_up_ref": "instruction:101",
         }
         self.assertEqual(
@@ -244,9 +251,40 @@ class ResearchAllocationValidationTests(unittest.TestCase):
 
     def test_portfolio_risk_reference_resolves_to_current_position(self):
         data = valid_input()
-        data["snapshot"]["positions"] = [{"symbol": "MSFT"}]
+        data["snapshot"]["positions"] = [{"symbol": "QZXX"}]
         selected = agenda(data)["candidates"][0]
-        selected["portfolio_risk_ref"] = "position:MSFT"
+        selected["portfolio_risk_ref"] = "position:QZXX"
+
+        self.assertEqual(
+            validate_research_allocation(data, required=True),
+            [],
+        )
+
+    def test_cash_reference_resolves_from_an_attested_snapshot(self):
+        """#416: an attested portfolio snapshot carries cash_pct, never the
+        raw cash field -- portfolio:cash must still resolve against it."""
+        data = valid_input()
+        data["snapshot"].pop("cash", None)
+        data["snapshot"]["cash_pct"] = 12.5
+        selected = agenda(data)["candidates"][0]
+        selected["portfolio_risk_ref"] = "portfolio:cash"
+
+        self.assertEqual(
+            validate_research_allocation(data, required=True),
+            [],
+        )
+
+    def test_position_reference_resolves_to_an_attested_position(self):
+        """#416: an attested position row carries symbol/conid and a
+        weight_pct, never a market_value -- position:<sym> must still
+        resolve the same way it does against a raw position."""
+        data = valid_input()
+        data["snapshot"]["positions"] = [{
+            "symbol": "QZXX", "asset_class": "STK", "side": "long",
+            "weight_pct": 4.2,
+        }]
+        selected = agenda(data)["candidates"][0]
+        selected["portfolio_risk_ref"] = "position:QZXX"
 
         self.assertEqual(
             validate_research_allocation(data, required=True),
@@ -477,7 +515,7 @@ class ResearchAllocationValidationTests(unittest.TestCase):
         )
         self.assertIn(
             "research_direction_committed_question_unaddressed:"
-            "msft-capex:capex-bridge",
+            "qzxx-capex:capex-bridge",
             errors,
         )
 
@@ -489,7 +527,7 @@ class ResearchAllocationValidationTests(unittest.TestCase):
         selected["portfolio_risk_ref"] = None
         selected["opportunity_id"] = "vrt-special-situation"
         selected["target_missing_information_id"] = "valuation-bridge"
-        rejected["opportunity_id"] = "msft-capex"
+        rejected["opportunity_id"] = "qzxx-capex"
         rejected["target_missing_information_id"] = "capex-bridge"
         plan = agenda(data)["allocation_plan"]
         plan["portfolio_risk"] = 0
@@ -546,7 +584,7 @@ class ResearchAllocationValidationTests(unittest.TestCase):
         plan["portfolio_risk"] = 0
         plan["new_opportunity"] = 1
         self.assertIn(
-            "research_allocation_variance_invalid:required",
+            "research_allocation_variance_invalid:required:portfolio_risk",
             validate_research_allocation(data, required=True),
         )
 

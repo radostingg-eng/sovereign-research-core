@@ -66,10 +66,16 @@ def is_promoted_input(path: Path, policy: dict[str, Any] | None = None) -> bool:
     marker = marker_path(path.parent, path.name)
     if not marker.exists():
         return False
-    return marker.read_text(encoding="utf-8").strip() == content_sha256(path)
+    digest = content_sha256(path)
+    actual = marker.read_text(encoding="utf-8").strip()
+    # New promotion markers carry the same filename@sha256 identity used by
+    # candidate and refusal IDs. Accept the historical bare digest form so
+    # upgrading the verifier does not invalidate already-promoted inputs.
+    return actual in {digest, f"{path.name}@sha256:{digest}"}
 
 
 def verify_canonical_inputs(input_dir: Path | str) -> list[str]:
+    from .work_order import NEXT_RUN_FILENAME
     input_dir = Path(input_dir)
     policy = load_policy(input_dir)
     if policy is None:
@@ -82,7 +88,7 @@ def verify_canonical_inputs(input_dir: Path | str) -> list[str]:
         ][:1]
     errors = []
     for path in sorted(input_dir.glob("*.json")):
-        if path.name == "FEEDBACK.json" or path.name.startswith("."):
+        if path.name in ("FEEDBACK.json", NEXT_RUN_FILENAME) or path.name.startswith("."):
             continue
         if not is_promoted_input(path, policy):
             errors.append(f"host_input_not_promoted:{path.name}")

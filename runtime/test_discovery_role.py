@@ -392,7 +392,7 @@ class DiscoveryProjectionAndDispositionTests(unittest.TestCase):
         rows = [{
             "worker_record_id": "discovery-2",
             "disposition": "rejected",
-            "evidence": [],
+            "evidence": ["stage:research_director"],
             "rationale": "Lithium demand thesis is already covered internally.",
             "revisit_condition": None,
         }]

@@ -43,6 +43,36 @@ measurement is overdue and remains in the matured denominator. It does not
 block a distinct future measurement event. Superseding an overdue forecast
 neither resolves nor retires it; exact event duplicates remain forbidden.
 
+### Mac-resolved SEC XBRL forecasts (#416 Phase 2a)
+
+From cycles effective after 2026-10-28T00:00Z a forecast may carry an
+optional `resolution` contract of kind `sec_xbrl`: exact CIK, us-gaap
+concept, USD unit, divisor, duration period, original form (`10-Q` or
+`10-K`, never `/A`) and the prior-period baseline fact the host cited.
+Registration validates it without network access; an invalid contract drops
+only that forecast. Before the cutover the key is an unknown field, as
+before. `runtime/forecast_resolver.py` runs once per local primary executor
+pass (never during admission or replay; `SOVEREIGN_FORECAST_RESOLVER=0`
+disables it) and scores matured forecasts from SEC companyconcept: exact
+start/end, earliest `filed` original form, identical (accn, val) collapsed.
+Before scoring it checks the SEC submissions index: an 8-K item 2.02
+accepted after the period end and at or before registration means the
+results were already public. Terminal, unscored statuses (never a miss):
+`ambiguous` (distinct earliest values), `baseline_unverified`,
+`filed_before_registration` (filed on or before the registration date),
+`public_before_registration`, `source_not_found` (HTTP 404) and
+`no_matching_fact` (none 120 days after target_at plus the window). No fact
+before that is pending; any other source failure, including the submissions
+check, is retried and never scored. Each pass fetches at most five concepts
+and rotates its start with the pass hour so failing forecasts cannot starve
+the rest. A late filing still resolves with `lateness_seconds`. The raw
+responses are stored under `tool_artifacts/sha256` and cited by the
+outcome. The Mac owns these
+outcomes: a host `forecast_outcomes` row for one is quarantined and cannot
+invalidate it. Calibration reports the `mac_resolver:sec_xbrl` stratum
+separately (`resolver_calibration`, and `resolver_stratum` in
+`ops/maturity_status.py`) and never pools it with host-measured outcomes.
+
 ## Metrics
 
 Track by bucket:
@@ -63,7 +93,17 @@ forecast outcomes and, only when cycle identity matches exactly, instruction
 reconciliations. It exposes:
 
 - persisted probability calibration as the sole Brier/log-loss source
-- direction-only recommendation/acceptance/rejection forecast rates
+- per stratum (source, kind, unit), Brier skill against a base rate frozen
+  from outcomes journaled before each forecast's registration receipt and
+  observed by its registration time (`skill_vs_frozen_base_rate`), over the
+  same persisted outcomes
+- effective n (event clusters on one underlying within 3 NYSE trading days)
+  next to raw n, with cluster-weighted true rate and Brier (`clustered`); see
+  `docs/EVALUATION_RECORDS.md`, "Third slice as built"
+- direction-only recommendation/acceptance/rejection forecast rates, excluding
+  invalidated outcomes (`directional_decision_metrics`) and, so an invalidation
+  cannot hide an adverse outcome, including them
+  (`directional_including_invalidated`)
 - range forecasts separately through probability calibration
 - unit/kind/direction-stratified observed deltas
 - accepted unchanged/modified, submitted, executed and no-fill counts

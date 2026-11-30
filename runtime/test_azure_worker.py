@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -11,11 +12,26 @@ from unittest.mock import patch
 
 from ops.azure_worker import (
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_REASONING_EFFORT,
+    DISCOVERY_ROLE,
+    MAX_PREVIOUS_WORK_ROWS,
+    build_previous_work,
     build_request,
     call_azure,
+    main as azure_worker_main,
+    private_text_reasons,
     run_worker,
     select_target,
 )
+from runtime.audit_store import AuditJournal
+from runtime.opportunity_ledger import (
+    MAX_FEEDBACK_ITEMS,
+    identity_fingerprint,
+    opportunity_ledger_summary,
+)
+from runtime.privacy_boundary import worker_packet_violations
+from runtime.scan_candidates import extract as extract_scan_candidates
+from runtime.cycle_receipt import build_receipt
 from runtime.research_inbox import (
     load_inbox_record,
     research_inbox_summary,
@@ -24,6 +40,7 @@ from runtime.research_inbox import (
 
 ROOT = Path(__file__).resolve().parent.parent
 PLIST = ROOT / "ops" / "com.sovereign.azureworker.plist"
+DISCOVERY_PLIST = ROOT / "ops" / "com.sovereign.azureworker.azure.a.discovery.plist"
 INSTALLER = ROOT / "ops" / "install_azure_workers.sh"
 RUNNER = ROOT / "ops" / "run_azure_worker.sh"
 
@@ -61,12 +78,152 @@ def feedback(*, not_shown=0):
     }
 
 
+def discovery_worker_record(
+    record_id: str,
+    *,
+    observed_at: str,
+    lead_theme: str = "theme",
+) -> dict:
+    return {
+        "schema_version": 1,
+        "record_id": record_id,
+        "worker_id": "azure-a-discovery",
+        "origin": "worker_attested",
+        "status": "completed",
+        "observed_at": observed_at,
+        "expires_at": "2026-09-21T00:00:00Z",
+        "deployment": {"deployment": "gpt-test"},
+        "selection": {"rule": "discovery_target_from_ledger_identities"},
+        "request": {"sha256": "a" * 64},
+        "target": {"question_id": record_id},
+        "result": {
+            "summary": f"Discovery summary for {lead_theme}.",
+            "leads": [{
+                "instrument_or_theme": lead_theme,
+                "strategy_family": "family-a",
+                "mechanism_or_thesis": f"Thesis for {lead_theme}.",
+                "why_now": "Now.",
+                "strongest_primary_evidence": "Evidence.",
+                "strongest_counterevidence": "Counter.",
+                "cheap_test": "Cheap test.",
+                "novelty_vs_existing": "Novel.",
+            }],
+        },
+    }
+
+
+def deep_research_worker_record(
+    record_id: str,
+    *,
+    observed_at: str,
+    question_id: str = "question-a",
+) -> dict:
+    return {
+        "schema_version": 1,
+        "record_id": record_id,
+        "worker_id": "azure-a-deep",
+        "origin": "worker_attested",
+        "status": "completed",
+        "observed_at": observed_at,
+        "expires_at": "2026-09-21T00:00:00Z",
+        "deployment": {"deployment": "gpt-test"},
+        "selection": {"rule": "bounded"},
+        "request": {"sha256": "a" * 64},
+        "target": {"question_id": question_id},
+        "result": {"summary": f"Deep-research summary for {question_id}."},
+    }
+
+
 class AzureWorkerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="azure-worker-"))
         self.addCleanup(shutil.rmtree, self.root)
         self.feedback = self.root / "FEEDBACK.json"
         self.outbox = self.root / "outbox"
+
+    def write_worker_record(self, record: dict) -> None:
+        path = (
+            self.root
+            / "research_inbox"
+            / record["worker_id"]
+            / f"{record['record_id']}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    def write_finalized_worker_verdict(
+        self,
+        record_id: str,
+        *,
+        disposition: str = "rejected",
+        revisit_condition: str | None = None,
+    ) -> None:
+        journal = AuditJournal(
+            self.root / "audit" / "2026-09-20.jsonl"
+        )
+        cycle_id = f"cycle-{record_id}"
+        journal.append(
+            record_id=f"worker-research-disposition:{cycle_id}:{record_id}",
+            record_type="worker_research_disposition",
+            agent="sovereign-host",
+            caused_by=(),
+            payload={
+                "schema_version": 1,
+                "cycle_id": cycle_id,
+                "worker_record_id": record_id,
+                "worker_id": "azure-a-discovery",
+                "disposition": disposition,
+                "evidence": ["stage:research_director"],
+                "rationale": "Exact archived verdict.",
+                "revisit_condition": revisit_condition,
+            },
+        )
+        journal.append(
+            record_id=f"cycle-receipt:{cycle_id}",
+            record_type="cycle_receipt",
+            agent="sovereign-host",
+            caused_by=(),
+            payload=build_receipt(
+                cycle_id=cycle_id,
+                run_id=f"run-{cycle_id}",
+                started_at="2026-09-20T12:00:00Z",
+                completed_at="2026-09-20T12:01:00Z",
+                mode="host_input_replay",
+                snapshot_id=f"{cycle_id}:snapshot",
+                stages=[{
+                    "stage_id": "research_director",
+                    "agent_id": "host",
+                    "status": "completed",
+                    "execution_order": 1,
+                    "started_at": "2026-09-20T12:00:00Z",
+                    "completed_at": "2026-09-20T12:01:00Z",
+                    "tools_used": [],
+                }],
+                tools_used=[],
+                status="completed",
+                decision_status="wait",
+                required_stages=["research_director"],
+                self_improvement={
+                    "status": "none",
+                    "mutation_ids": [],
+                    "gates": {},
+                },
+                host={"cognitive_execution_claim": "test"},
+                host_input_schema_version=4,
+            ),
+        )
+        journal.append(
+            record_id=f"cycle-finalization:{cycle_id}",
+            record_type="cycle_finalization",
+            agent="sovereign-host",
+            caused_by=(f"cycle-receipt:{cycle_id}",),
+            payload={
+                "schema_version": 1,
+                "cycle_id": cycle_id,
+                "input": {"canonical_sha256": "a" * 64},
+                "receipt": {"record_id": f"cycle-receipt:{cycle_id}"},
+            },
+        )
 
     def installer_env(self, name, **overrides):
         root = self.root / name
@@ -149,6 +306,397 @@ class AzureWorkerTests(unittest.TestCase):
         self.assertNotEqual(first["question_id"], second["question_id"])
         self.assertNotEqual(first["selection_index"], second["selection_index"])
 
+    def test_previous_work_is_built_and_capped_newest_first(self):
+        for index in range(10):
+            self.write_worker_record(discovery_worker_record(
+                f"lead-{index:02d}",
+                observed_at=f"2026-09-20T{index:02d}:00:00Z",
+                lead_theme=f"theme-{index:02d}",
+            ))
+
+        entries = build_previous_work(
+            {},
+            profile_root=self.root,
+            worker_id="azure-a-discovery",
+            role=DISCOVERY_ROLE,
+        )
+
+        self.assertEqual(len(entries), MAX_PREVIOUS_WORK_ROWS)
+        self.assertEqual(entries[0]["worker_record_id"], "lead-09")
+        self.assertEqual(entries[-1]["worker_record_id"], "lead-02")
+        self.assertIn("theme-09", entries[0]["proposed"])
+
+    def test_previous_work_joins_host_verdict_by_record_id(self):
+        self.write_worker_record(discovery_worker_record(
+            "lead-used",
+            observed_at="2026-09-20T10:00:00Z",
+        ))
+        self.write_worker_record(discovery_worker_record(
+            "lead-unverdicted",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        feedback_with_adoption = {
+            "worker_research_adoption": {
+                "recent": [{
+                    "worker_record_id": "lead-used",
+                    "disposition": "used_as_lead",
+                    "rationale": "Passed the cheap test this cycle.",
+                    "evidence": ["stage:research_director"],
+                }],
+            },
+        }
+
+        entries = build_previous_work(
+            feedback_with_adoption,
+            profile_root=self.root,
+            worker_id="azure-a-discovery",
+            role=DISCOVERY_ROLE,
+        )
+        by_id = {entry["worker_record_id"]: entry for entry in entries}
+
+        self.assertEqual(
+            by_id["lead-used"]["host_verdict"],
+            {
+                "disposition": "used_as_lead",
+                "rationale": "Passed the cheap test this cycle.",
+                "evidence_cited": True,
+            },
+        )
+        self.assertEqual(
+            by_id["lead-unverdicted"]["host_verdict"], "no_verdict",
+        )
+
+    def test_previous_work_uses_exact_finalized_verdict_lookup(self):
+        for index in range(12):
+            self.write_worker_record(discovery_worker_record(
+                f"lead-{index:02d}",
+                observed_at=f"2026-09-20T{index:02d}:00:00Z",
+            ))
+        self.write_finalized_worker_verdict(
+            "lead-09",
+            revisit_condition="Revisit after primary source update." * 10,
+        )
+        feedback_with_bounded_adoption = {
+            "worker_research_adoption": {
+                "recent": [{
+                    "worker_record_id": "lead-00",
+                    "disposition": "used_as_lead",
+                    "rationale": "Wrong bounded row.",
+                    "evidence": ["stage:research_director"],
+                }],
+            },
+        }
+
+        entries = build_previous_work(
+            feedback_with_bounded_adoption,
+            profile_root=self.root,
+            worker_id="azure-a-discovery",
+            role=DISCOVERY_ROLE,
+        )
+        verdict = {
+            entry["worker_record_id"]: entry["host_verdict"]
+            for entry in entries
+        }["lead-09"]
+
+        self.assertEqual(verdict["disposition"], "rejected")
+        self.assertEqual(verdict["rationale"], "Exact archived verdict.")
+        self.assertLessEqual(len(verdict["revisit_condition"]), 200)
+
+    def test_previous_work_covers_deep_research_role(self):
+        self.write_worker_record(deep_research_worker_record(
+            "deep-one",
+            observed_at="2026-09-20T10:00:00Z",
+            question_id="question-a",
+        ))
+
+        entries = build_previous_work(
+            {},
+            profile_root=self.root,
+            worker_id="azure-a-deep",
+            role="deep_research",
+        )
+
+        self.assertEqual(len(entries), 1)
+        self.assertIn("question-a", entries[0]["proposed"])
+
+    def test_private_book_text_is_detected_but_public_research_is_not(self):
+        private = {
+            "What premium is available against the existing 2,350-share "
+            "position?": {"position_size", "holding"},
+            "Does the chain quote the held XYZ strikes and expiries?": {
+                "holding",
+            },
+            "Should we roll the short 45 puts before earnings?": {
+                "strike_held",
+            },
+            "Can 12 contracts be closed at mid?": {"position_size"},
+            "Does net liquidation cover the margin requirement?": {"account"},
+            "The answer changes the risk of adding to existing exposure.": {
+                "holding",
+            },
+        }
+        for text, reasons in private.items():
+            self.assertEqual(set(private_text_reasons(text)), reasons, text)
+        for text in (
+            "Did the company repurchase 10 million shares in Q3?",
+            "How many shares are held by insiders after the offering?",
+            "Does guidance take into account tariffs and the market "
+            "position in China?",
+            "What is the implied value at the current share price?",
+            "Will dilution to existing shareholders exceed 2%?",
+        ):
+            self.assertEqual(private_text_reasons(text), [], text)
+
+    def test_select_target_skips_private_book_questions(self):
+        value = feedback()
+        question = value["opportunity_ledger"]["items"][0][
+            "research_state"]["missing_information"][0]
+        question["question"] = "What premium is available on the held XYZ shares?"
+
+        target = select_target(value)
+
+        self.assertEqual(target["candidate_count"], 1)
+        self.assertEqual(target["question_id"], "question-a")
+
+    def test_private_book_text_never_leaves_the_worker(self):
+        with self.assertRaisesRegex(ValueError, "private_account_data"):
+            build_request({
+                "question": "Which expiry fits?",
+                "why_it_matters": "It sizes the 9,999-share position.",
+            })
+        private = deep_research_worker_record(
+            "deep-private", observed_at="2026-09-20T10:00:00Z",
+        )
+        private["result"]["summary"] = "Premium on the held XYZ shares is thin."
+        self.write_worker_record(private)
+        self.write_worker_record(deep_research_worker_record(
+            "deep-public", observed_at="2026-09-20T11:00:00Z",
+        ))
+
+        entries = build_previous_work(
+            {},
+            profile_root=self.root,
+            worker_id="azure-a-deep",
+            role="deep_research",
+        )
+
+        self.assertEqual(
+            [entry["worker_record_id"] for entry in entries], ["deep-public"],
+        )
+        with self.assertRaisesRegex(ValueError, "private_account_data"):
+            build_request(
+                {"question": "Q?", "previous_work": [
+                    {"proposed": "held XYZ shares"},
+                ]},
+                role="deep_research",
+            )
+
+    def test_previous_work_is_empty_for_non_memory_roles(self):
+        self.write_worker_record(discovery_worker_record(
+            "lead-one",
+            observed_at="2026-09-20T10:00:00Z",
+        ))
+
+        entries = build_previous_work(
+            {},
+            profile_root=self.root,
+            worker_id="azure-a-discovery",
+            role="primary_frame",
+        )
+
+        self.assertEqual(entries, [])
+
+    def test_previous_work_never_carries_a_forbidden_key(self):
+        self.write_worker_record(discovery_worker_record(
+            "lead-one",
+            observed_at="2026-09-20T10:00:00Z",
+        ))
+        feedback_with_adoption = {
+            "worker_research_adoption": {
+                "recent": [{
+                    "worker_record_id": "lead-one",
+                    "disposition": "rejected",
+                    "rationale": "Tested and killed.",
+                    "evidence": ["stage:research_director"],
+                }],
+            },
+        }
+
+        entries = build_previous_work(
+            feedback_with_adoption,
+            profile_root=self.root,
+            worker_id="azure-a-discovery",
+            role=DISCOVERY_ROLE,
+        )
+        target = {
+            "question_id": "q",
+            "question": "Question?",
+            "why_it_matters": "Matters.",
+            "existing_identities": [],
+            "previous_work": entries,
+        }
+
+        request = build_request(target, role=DISCOVERY_ROLE)
+        encoded = json.dumps(request).casefold()
+
+        self.assertEqual(
+            json.loads(request["input"])["previous_work"][0][
+                "worker_record_id"
+            ],
+            entries[0]["worker_record_id"],
+        )
+        for forbidden in (
+            "\"account\"",
+            "\"account_id\"",
+            "\"cash\"",
+            "\"net_liquidation_value\"",
+            "\"positions\"",
+            "\"quantity\"",
+        ):
+            self.assertNotIn(forbidden, encoded)
+
+    def test_reasoning_effort_propagates_and_defaults_to_low(self):
+        target = select_target(feedback())
+
+        default_request = build_request(target)
+        high_request = build_request(target, reasoning_effort="high")
+
+        self.assertEqual(
+            default_request["reasoning"], {"effort": DEFAULT_REASONING_EFFORT},
+        )
+        self.assertEqual(default_request["reasoning"], {"effort": "low"})
+        self.assertEqual(high_request["reasoning"], {"effort": "high"})
+        with self.assertRaises(ValueError):
+            build_request(target, reasoning_effort="urgent")
+
+    def test_run_azure_worker_rejects_lead_priority_typo_before_python(self):
+        fake_python = self.root / "python-should-not-run"
+        fake_python.write_text(
+            "#!/bin/sh\nexit 99\n",
+            encoding="utf-8",
+        )
+        fake_python.chmod(0o755)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("SOVEREIGN_AZURE_")
+        }
+        env.update({
+            "PYTHON_BIN": str(fake_python),
+            "SOVEREIGN_AZURE_LEAD_PRIORITY": "primray",
+        })
+
+        result = subprocess.run(
+            [str(RUNNER), str(ROOT), "azure-a"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+
+        self.assertEqual(result.returncode, 64)
+        self.assertIn("SOVEREIGN_AZURE_LEAD_PRIORITY", result.stderr)
+
+    def test_fixed_question_rotation_is_retired_without_a_model_call(self):
+        """Retrospective 2026-10-28: azure-a and azure-a-deep no longer spend
+        on the fixed rotation; discovery and an explicit opt-in still run."""
+        outbox = self.root / "rotation-outbox"
+
+        def main_with(role, *extra, env=None):
+            argv = [
+                "--feedback", str(self.feedback), "--outbox-dir", str(outbox),
+                "--worker-id", f"worker-{role}", "--endpoint", "https://e",
+                "--deployment", "d", "--subscription", "s", "--role", role,
+                *extra,
+            ]
+            environ = {
+                key: value for key, value in os.environ.items()
+                if key != "SOVEREIGN_AZURE_FIXED_ROTATION"
+            }
+            environ.update(env or {})
+            with patch.dict(os.environ, environ, clear=True), \
+                    patch("ops.azure_worker.run_worker",
+                          return_value=outbox / "record.json") as worker, \
+                    patch("builtins.print") as printed:
+                self.assertEqual(azure_worker_main(argv), 0)
+            return worker, printed
+
+        for role in ("primary_frame", "deep_research"):
+            worker, printed = main_with(role)
+            worker.assert_not_called()
+            self.assertEqual(
+                json.loads(printed.call_args.args[0])["reason"],
+                "fixed_rotation_retired",
+            )
+        self.assertFalse(outbox.exists())
+        for role, extra, env in (
+            (DISCOVERY_ROLE, (), None),
+            ("deep_research", ("--fixed-rotation",), None),
+            ("primary_frame", (), {"SOVEREIGN_AZURE_FIXED_ROTATION": "enabled"}),
+        ):
+            worker, _printed = main_with(role, *extra, env=env)
+            worker.assert_called_once()
+            self.assertEqual(worker.call_args.kwargs["role"], role)
+
+    def test_run_worker_sends_previous_work_and_reasoning_effort(self):
+        self.write_worker_record(discovery_worker_record(
+            "lead-one",
+            observed_at="2026-09-20T10:00:00Z",
+        ))
+        self.feedback.write_text(
+            json.dumps({
+                "opportunity_ledger": {"not_shown": 0, "items": []},
+            }),
+            encoding="utf-8",
+        )
+        captured = {}
+
+        def caller(**kwargs):
+            captured["request_body"] = kwargs["request_body"]
+            return (
+                {
+                    "summary": "Discovery summary.",
+                    "uncertainties": [],
+                    "suggested_next_question": "What next?",
+                    "leads": [{
+                        "instrument_or_theme": "new-theme",
+                        "strategy_family": "family-b",
+                        "mechanism_or_thesis": "Thesis.",
+                        "why_now": "Now.",
+                        "strongest_primary_evidence": "Evidence.",
+                        "strongest_counterevidence": "Counter.",
+                        "cheap_test": "Cheap test.",
+                        "novelty_vs_existing": "Novel.",
+                    }],
+                },
+                {"id": "response-1", "model": "gpt-test", "usage": {}},
+            )
+
+        run_worker(
+            feedback_path=self.feedback,
+            outbox_dir=self.root / "research_inbox" / "azure-a-discovery",
+            worker_id="azure-a-discovery",
+            endpoint="https://example.openai.azure.com",
+            deployment="gpt-test",
+            subscription_id="sub-test",
+            role=DISCOVERY_ROLE,
+            reasoning_effort="high",
+            profile_root=self.root,
+            now=datetime(2026, 9, 20, 11, tzinfo=timezone.utc),
+            caller=caller,
+        )
+
+        self.assertEqual(
+            captured["request_body"]["reasoning"], {"effort": "high"},
+        )
+        sent_input = json.loads(captured["request_body"]["input"])
+        self.assertEqual(len(sent_input["previous_work"]), 1)
+        self.assertEqual(
+            sent_input["previous_work"][0]["worker_record_id"],
+            "lead-one",
+        )
+
     def test_incomplete_bounded_projection_produces_no_target(self):
         self.assertIsNone(select_target(feedback(not_shown=1)))
 
@@ -184,6 +732,157 @@ class AzureWorkerTests(unittest.TestCase):
                          "configuration_error")
         self.assertEqual(summary["worker_alerts"][0]["error_code"],
                          "opportunity_ledger_truncated")
+
+    def ledger_past_feedback_cap(self) -> dict:
+        """A synthetic ledger one opportunity past the FEEDBACK item cap,
+        as on 2026-10-28 when a thirteenth opportunity pushed the oldest
+        one out of the bounded items."""
+        journal = AuditJournal(self.root / "ledger" / "journal.jsonl")
+        for number in range(MAX_FEEDBACK_ITEMS + 1):
+            identity = {
+                "instrument": f"syn{number:02}",
+                "instrument_type": "equity",
+                "strategy_family": "event_driven",
+                "direction": "long",
+                "thesis_key": f"synthetic-thesis-{number:02}",
+            }
+            journal.append(
+                record_id=f"opportunity-event:syn{number:02}",
+                record_type="opportunity_event",
+                agent="sovereign-host",
+                payload={
+                    "event_id": f"syn{number:02}",
+                    "cycle_id": f"cycle-syn{number:02}",
+                    "opportunity_id": f"opportunity-syn{number:02}",
+                    "identity_fingerprint": identity_fingerprint(identity),
+                    "identity": identity,
+                    "observed_at": f"2026-10-28T{number:02}:00:00Z",
+                    "to_state": "new",
+                    "rationale": "Synthetic lead.",
+                    "evidence": [],
+                },
+            )
+        return opportunity_ledger_summary(journal.read())
+
+    def test_discovery_keeps_every_identity_past_the_feedback_cap(self):
+        ledger = self.ledger_past_feedback_cap()
+        self.assertEqual(ledger["not_shown"], 1)
+        self.assertNotIn(
+            "syn00",
+            [item["identity"]["instrument"] for item in ledger["items"]],
+        )
+        self.feedback.write_text(
+            json.dumps({"opportunity_ledger": ledger}), encoding="utf-8"
+        )
+        captured = {}
+
+        def caller(**kwargs):
+            captured["request_body"] = kwargs["request_body"]
+            return (
+                {
+                    "summary": "Discovery summary.",
+                    "uncertainties": [],
+                    "suggested_next_question": "What next?",
+                    "leads": [{
+                        "instrument_or_theme": "SYNQ",
+                        "strategy_family": "garp",
+                        "mechanism_or_thesis": "Thesis.",
+                        "why_now": "Now.",
+                        "strongest_primary_evidence": "Evidence.",
+                        "strongest_counterevidence": "Counter.",
+                        "cheap_test": "Cheap test.",
+                        "novelty_vs_existing": "Novel.",
+                    }],
+                    "falsification_conditions": [{
+                        "claim": "Thesis.",
+                        "condition": "Counter is verified.",
+                        "evidence_needed": "Cheap test.",
+                    }],
+                },
+                {"id": "response-1", "model": "gpt-test", "usage": {}},
+            )
+
+        path = run_worker(
+            feedback_path=self.feedback,
+            outbox_dir=self.root / "research_inbox" / "azure-a-discovery",
+            worker_id="azure-a-discovery",
+            endpoint="https://example.openai.azure.com",
+            deployment="gpt-test",
+            subscription_id="sub-test",
+            role=DISCOVERY_ROLE,
+            profile_root=self.root,
+            now=datetime(2026, 10, 28, 23, 45, tzinfo=timezone.utc),
+            caller=caller,
+        )
+
+        record = load_inbox_record(path)
+        self.assertEqual(record["status"], "completed")
+        candidates, _runs = extract_scan_candidates([record])
+        self.assertEqual(
+            [(row["symbol"], row["source"]) for row in candidates.values()],
+            [("SYNQ", "discovery_lead")],
+        )
+        sent = json.loads(captured["request_body"]["input"])
+        self.assertEqual(
+            [row["instrument"] for row in sent["existing_identities"]],
+            [f"syn{number:02}" for number in range(MAX_FEEDBACK_ITEMS + 1)],
+        )
+
+    def test_incomplete_identity_set_still_fails_visibly(self):
+        complete = self.ledger_past_feedback_cap()
+        old_shape = {
+            key: value for key, value in complete.items()
+            if key != "identity_index"
+        }
+        for case, role, ledger in (
+            ("no_identity_index", DISCOVERY_ROLE, old_shape),
+            ("index_short_of_total", DISCOVERY_ROLE,
+             {**complete, "total": complete["total"] + 1}),
+            ("items_role", "primary_frame", complete),
+        ):
+            with self.subTest(case):
+                self.feedback.write_text(
+                    json.dumps({"opportunity_ledger": ledger}),
+                    encoding="utf-8",
+                )
+
+                def caller(**_kwargs):
+                    self.fail("An incomplete ledger must not call the model.")
+
+                record = load_inbox_record(run_worker(
+                    feedback_path=self.feedback,
+                    outbox_dir=self.outbox / case,
+                    worker_id="azure-a-discovery",
+                    endpoint="https://example.openai.azure.com",
+                    deployment="gpt-test",
+                    subscription_id="sub-test",
+                    role=role,
+                    profile_root=self.root,
+                    now=datetime(2026, 10, 28, 23, 45, tzinfo=timezone.utc),
+                    caller=caller,
+                ))
+                self.assertEqual(
+                    record["error"]["detail_code"],
+                    "opportunity_ledger_truncated",
+                )
+    def test_exception_fields_in_feedback_never_reach_the_worker(self):
+        """docs/PRIVACY_BOUNDARY.md: attestation percentages, order counts
+        and instruction terms are for the host and the executor only."""
+        data = feedback()
+        item = data["opportunity_ledger"]["items"][0]
+        item["snapshot"] = {"cash_pct": 7.5, "positions": [
+            {"symbol": "QRS", "weight_pct": 12.5}]}
+        item["instruction"] = {"quantity": 1, "limit_price": 2.15}
+        item["research_state"]["missing_information"][0]["cash_pct"] = 7.5
+        request = build_request(select_target(data))
+        self.assertEqual(
+            worker_packet_violations(json.loads(request["input"])), [])
+        target = select_target(feedback())
+        for leak in ({"weight_pct": 12.5}, {"cash_pct": 7.5},
+                     {"previous_work": [{"limit_price": 2.15}]}):
+            with self.subTest(leak), self.assertRaisesRegex(
+                    ValueError, "private_account_data"):
+                build_request({**target, **leak})
 
     def test_request_contains_no_account_state(self):
         request = build_request(select_target(feedback()))
@@ -578,6 +1277,112 @@ class AzureWorkerTests(unittest.TestCase):
             "invalid_structured_output",
         )
 
+    def test_os_errors_are_classified_without_leaking_local_paths(self):
+        from ops.azure_worker import _safe_error_detail_code
+
+        cases = (
+            (FileNotFoundError(
+                errno.ENOENT, "missing", "/Users/private/.azure/az"
+            ), "io_not_found"),
+            (PermissionError(
+                errno.EACCES, "denied", "/Users/private/.azure/config"
+            ), "io_permission_denied"),
+            (NotADirectoryError(
+                errno.ENOTDIR, "not a directory", "/Users/private/.azure"
+            ), "io_not_directory"),
+            (IsADirectoryError(
+                errno.EISDIR, "is a directory", "/Users/private/.azure"
+            ), "io_is_directory"),
+            (OSError(errno.ENOSPC, "no space", "/private/cache"), "io_no_space"),
+            (OSError(errno.EMFILE, "too many open files", "/private/cache"),
+             "io_fd_exhausted"),
+            (OSError(errno.ENFILE, "system fd table full", "/private/cache"),
+             "io_fd_exhausted"),
+            (TimeoutError(
+                getattr(errno, "ETIMEDOUT", 110), "timed out", "/private/cache"
+            ), "io_timed_out"),
+            (TimeoutError("The read operation timed out"), "io_timed_out"),
+            (BrokenPipeError(errno.EPIPE, "broken pipe", "/private/pipe"),
+             "io_broken_pipe"),
+            (OSError(errno.EIO, "generic I/O failure", "/private/cache"),
+             "io_error"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                actual = _safe_error_detail_code(error)
+                self.assertEqual(actual, expected)
+                self.assertNotIn("/Users/private", actual)
+                self.assertNotIn("/private", actual)
+
+    def test_os_failure_records_sanitized_attempt_outcome(self):
+        self.feedback.write_text(json.dumps(feedback()), encoding="utf-8")
+
+        def caller(**_kwargs):
+            raise FileNotFoundError(
+                errno.ENOENT, "missing", "/Users/private/.azure/az"
+            )
+
+        path = run_worker(
+            feedback_path=self.feedback,
+            outbox_dir=self.outbox,
+            worker_id="azure-a-deep",
+            endpoint="https://example.openai.azure.com",
+            deployment="gpt-test",
+            subscription_id="sub-test",
+            auth_mode="azure_cli_key",
+            now=datetime(2026, 9, 19, 22, tzinfo=timezone.utc),
+            caller=caller,
+        )
+        raw = path.read_text(encoding="utf-8")
+        value = load_inbox_record(path)
+
+        self.assertEqual(value["status"], "configuration_error")
+        self.assertEqual(value["error"]["detail_code"], "io_not_found")
+        self.assertEqual(
+            value["request"]["attempts"][0]["outcome"],
+            "io_not_found",
+        )
+        self.assertNotIn("/Users/private", raw)
+        self.assertNotIn(".azure/az", raw)
+
+    def test_model_read_timeout_is_a_model_timeout_not_configuration(self):
+        # A socket read timeout (errno None) while the model was still
+        # reasoning used to surface as configuration_error/io_error.
+        self.feedback.write_text(json.dumps(feedback()), encoding="utf-8")
+        timeouts = []
+
+        def slow_urlopen(_request, *, timeout):
+            timeouts.append(timeout)
+            raise TimeoutError("The read operation timed out")
+
+        with (
+            patch("ops.azure_worker._api_key", return_value="key-test"),
+            patch("ops.azure_worker.urlopen", side_effect=slow_urlopen),
+        ):
+            path = run_worker(
+                feedback_path=self.feedback,
+                outbox_dir=self.outbox,
+                worker_id="azure-a-discovery",
+                endpoint="https://example.openai.azure.com",
+                deployment="gpt-test",
+                subscription_id="sub-test",
+                auth_mode="azure_cli_key",
+                role=DISCOVERY_ROLE,
+                reasoning_effort="high",
+                now=datetime(2026, 10, 27, 20, 45, tzinfo=timezone.utc),
+            )
+        value = load_inbox_record(path)
+
+        self.assertEqual(value["status"], "model_error")
+        self.assertEqual(value["error"]["detail_code"], "io_timed_out")
+        self.assertEqual(
+            value["request"]["attempts"][0]["outcome"], "model_error"
+        )
+        # High-effort reasoning calls take about 90 s; the ceiling must
+        # leave room for them instead of discarding the answer.
+        self.assertEqual(len(timeouts), 1)
+        self.assertGreater(timeouts[0], 90)
+
     def test_auth_failure_writes_marker_and_does_not_raise(self):
         self.feedback.write_text(json.dumps(feedback()), encoding="utf-8")
 
@@ -624,6 +1429,7 @@ class AzureWorkerTests(unittest.TestCase):
             "REPLACE_WITH_KEY_VAULT_NAME",
             "REPLACE_WITH_KEY_SECRET_NAME",
             "REPLACE_WITH_KEY_VAULT_SUBSCRIPTION",
+            "REPLACE_WITH_LEAD_PRIORITY",
         ):
             self.assertIn(placeholder, text)
         installer = INSTALLER.read_text(encoding="utf-8")
@@ -640,6 +1446,15 @@ class AzureWorkerTests(unittest.TestCase):
         self.assertIn('"azure-a"', installer)
         self.assertIn('"azure-b"', installer)
         self.assertIn("publish_research_inbox.py", RUNNER.read_text())
+
+    def test_static_discovery_plist_marks_primary(self):
+        text = DISCOVERY_PLIST.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "<key>SOVEREIGN_AZURE_LEAD_PRIORITY</key>\n"
+            "    <string>primary</string>",
+            text,
+        )
 
     def test_optional_a_models_render_as_independent_workers(self):
         env, launch_agents, _launchctl_log = self.installer_env(
@@ -674,6 +1489,11 @@ class AzureWorkerTests(unittest.TestCase):
         self.assertIn("<string>gpt-6-astra</string>", deep)
         self.assertIn("<string>deep_research</string>", deep)
         self.assertIn("<string>4</string>", deep)
+        self.assertIn(
+            "<key>SOVEREIGN_AZURE_LEAD_PRIORITY</key>\n"
+            "    <string>primary</string>",
+            deep,
+        )
 
     def test_subs_a_installs_cleanly_without_subs_b(self):
         env, launch_agents, launchctl_log = self.installer_env(

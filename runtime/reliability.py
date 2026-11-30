@@ -13,6 +13,7 @@ from .accepted_inputs import finalized_cycle_ids
 from .audit_store import AuditJournal
 from .cycle_receipt import (
     ALLOWED_EXECUTOR_ORIGINS,
+    CLOUD_EXECUTOR_ORIGINS,
     validate_audit_receipt_record,
 )
 from .integrity import order_chain
@@ -24,7 +25,9 @@ from .learning_dispositions import (
 from .schedule_ledger import reliability_gate_summary
 
 RECENT_WINDOW_LIMIT = 8
-SCORECARD_BYTE_BUDGET = 12_000
+# 12_000 plus room for gate_summary.prior_run_reports (about 400 bytes with
+# one disagreement), so adding it does not hide Gate B slots.
+SCORECARD_BYTE_BUDGET = 12_500
 REPLAY_COMPATIBILITY_INCIDENT_CUTOFF = datetime(
     2026, 9, 18, 21, 13, 32, tzinfo=timezone.utc,
 )
@@ -82,6 +85,12 @@ def _bound_scorecard(scorecard: dict[str, Any]) -> dict[str, Any]:
             0,
         ),
         (gate, "audit_problems", "audit_problems_not_shown", -1),
+        (
+            gate.get("prior_run_reports"),
+            "recent_disagreements",
+            "disagreements_not_shown",
+            0,
+        ),
     )
     while _scorecard_size(scorecard) > SCORECARD_BYTE_BUDGET:
         changed = False
@@ -184,11 +193,14 @@ def _executor_provenance_summary(
             counts["unknown"] += 1
             continue
         involved = set(origins) | {writer}
-        if "github_fallback" in involved:
+        # The Actions event executor (github_event) is the primary of a
+        # deployment without a Mac, but it is not the Mac: it counts with
+        # the fallbacks, never toward primary_only (docs/NO_MAC_DEPLOYMENT.md).
+        if involved & CLOUD_EXECUTOR_ORIGINS:
             fallback_involved += 1
         if involved == {"local_primary"}:
             counts["primary_only"] += 1
-        elif involved == {"github_fallback"}:
+        elif involved <= CLOUD_EXECUTOR_ORIGINS:
             counts["fallback_only"] += 1
         elif involved == {"manual"}:
             counts["manual_only"] += 1
@@ -822,8 +834,8 @@ def operational_reliability(
         "unavailable_metrics": {
             "independent_autonomy_proof": (
                 "Trigger and intervention remain host-supplied. Gate A is "
-                "therefore host_claimed until an independent trigger source "
-                "is available."
+                "host_claimed, bounded by GitHub commit timing against the "
+                "slot grace window."
             ),
         },
     }

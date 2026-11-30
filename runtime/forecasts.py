@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .accepted_inputs import input_fingerprint
+from .admission_repair_cutover import (
+    blocked_decision_anchor,
+    forecast_persistence_view,
+)
 from .input_artifacts import load_input_data
 from .audit_store import AuditJournal
 from .integrity import order_chain
@@ -42,6 +47,64 @@ _EVIDENCE_REF = re.compile(
     r"^(?:stage:[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}|"
     r"finding:[A-Za-z0-9][A-Za-z0-9._:/-]{0,199})$"
 )
+
+# Optional registration ``resolution`` contract (#416 Phase 2a). Accepting a
+# new key changes what admission does with historical input, and every pass
+# re-admits not-yet-finalized history to verify persisted payloads, so it is
+# gated on the cycle's effective as_of exactly like
+# admission_policy.RESEARCH_STATE_ROW_QUARANTINE_EFFECTIVE_AT. Before the
+# cutover a ``resolution`` key is an extra field, as it always was.
+FORECAST_RESOLUTION_EFFECTIVE_AT = "2026-10-28T00:00:00Z"
+# Exactly these keys (plus resolution after the cutover above); FEEDBACK
+# forecast_calibration.templates.registration names them for the host.
+FORECAST_REGISTRATION_FIELDS = frozenset({
+    "forecast_id",
+    "opportunity_id",
+    "supersedes_forecast_id",
+    "thesis",
+    "metric",
+    "horizon",
+    "expectation",
+    "confidence_probability",
+    "benchmark",
+    "entry_context",
+    "risk_assumptions",
+    "portfolio_context",
+    "invalidation_condition",
+    "evidence",
+})
+RESOLUTION_KIND_SEC_XBRL = "sec_xbrl"
+SEC_XBRL_RESOLUTION_FIELDS = frozenset({
+    "kind",
+    "cik",
+    "taxonomy",
+    "concept",
+    "unit",
+    "currency",
+    "divisor",
+    "period",
+    "forms",
+    "baseline_fact",
+})
+SEC_XBRL_DIVISORS = (1, 1_000, 1_000_000, 1_000_000_000)
+SEC_XBRL_FORM_SETS = (["10-Q"], ["10-K"])
+SEC_XBRL_BASELINE_RELATIVE_TOLERANCE = 1e-9
+# A range bound more than one divisor step away from the baseline magnitude
+# is almost always a scale error (raw USD against millions), not a forecast.
+SEC_XBRL_BOUND_SCALE_FACTOR = 1_000
+# Terminal Mac resolver statuses that are not a hit or a miss.
+RESOLVER_UNRESOLVABLE_STATUSES = frozenset({
+    "ambiguous",
+    "baseline_unverified",
+    "filed_before_registration",
+    "public_before_registration",
+    "source_not_found",
+    "no_matching_fact",
+})
+_CIK = re.compile(r"^[0-9]{10}$")
+_US_GAAP_CONCEPT = re.compile(r"^[A-Z][A-Za-z0-9]{1,149}$")
+_SEC_ACCESSION = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
+_ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 def _text(value: Any) -> str:
@@ -78,8 +141,178 @@ def _registered_at(data: Mapping[str, Any]) -> str:
     return _text(effective_as_of(data))
 
 
+def forecast_resolution_applies(data: Mapping[str, Any]) -> bool:
+    """True when a cycle may carry a registration ``resolution`` contract."""
+    observed = _aware_timestamp(effective_as_of(data))
+    effective = _aware_timestamp(FORECAST_RESOLUTION_EFFECTIVE_AT)
+    return (
+        observed is not None
+        and effective is not None
+        and observed > effective
+    )
+
+
+def forecast_resolution(
+    payload: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """The frozen sec_xbrl contract of a persisted forecast, if any."""
+    resolution = payload.get("resolution")
+    if (
+        isinstance(resolution, Mapping)
+        and resolution.get("kind") == RESOLUTION_KIND_SEC_XBRL
+    ):
+        return resolution
+    return None
+
+
+def resolver_owned(payload: Mapping[str, Any]) -> bool:
+    """A sec_xbrl forecast is scored only by the Mac resolver."""
+    return forecast_resolution(payload) is not None
+
+
+def iso_date(value: Any) -> date | None:
+    if not isinstance(value, str) or _ISO_DATE.fullmatch(value) is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _validate_resolution(
+    value: Any,
+    *,
+    row: Mapping[str, Any],
+    index: int,
+) -> list[str]:
+    """Pure shape check of a sec_xbrl contract; never touches the network."""
+    code = f"forecast_resolution_invalid:{index}"
+    if not isinstance(value, Mapping):
+        return [f"{code}:not_object"]
+    errors = []
+    if set(value) != SEC_XBRL_RESOLUTION_FIELDS:
+        errors.append(f"{code}:fields")
+    if value.get("kind") != RESOLUTION_KIND_SEC_XBRL:
+        errors.append(f"{code}:kind")
+    cik = value.get("cik")
+    if not isinstance(cik, str) or _CIK.fullmatch(cik) is None:
+        errors.append(f"{code}:cik")
+    if value.get("taxonomy") != "us-gaap":
+        errors.append(f"{code}:taxonomy")
+    concept = value.get("concept")
+    if (
+        not isinstance(concept, str)
+        or _US_GAAP_CONCEPT.fullmatch(concept) is None
+    ):
+        errors.append(f"{code}:concept")
+    if value.get("unit") != "USD":
+        errors.append(f"{code}:unit")
+    if value.get("currency") != "USD":
+        errors.append(f"{code}:currency")
+    divisor = value.get("divisor")
+    divisor_valid = type(divisor) is int and divisor in SEC_XBRL_DIVISORS
+    if not divisor_valid:
+        errors.append(f"{code}:divisor")
+
+    period = value.get("period")
+    period_end = None
+    if (
+        not isinstance(period, Mapping)
+        or set(period) != {"start", "end"}
+        or (period_start := iso_date(period.get("start"))) is None
+        or (period_end := iso_date(period.get("end"))) is None
+        or period_start >= period_end
+    ):
+        period_end = None
+        errors.append(f"{code}:period")
+
+    forms = value.get("forms")
+    if isinstance(forms, list) and any(
+        isinstance(form, str) and "/A" in form.upper() for form in forms
+    ):
+        errors.append(f"{code}:forms_amendment")
+    elif forms not in SEC_XBRL_FORM_SETS:
+        errors.append(f"{code}:forms")
+
+    baseline_fact = value.get("baseline_fact")
+    baseline_end = None
+    baseline_raw = None
+    if not isinstance(baseline_fact, Mapping):
+        errors.append(f"{code}:baseline_fact")
+    else:
+        if set(baseline_fact) != {"accn", "start", "end", "value"}:
+            errors.append(f"{code}:baseline_fact_fields")
+        accn = baseline_fact.get("accn")
+        if (
+            not isinstance(accn, str)
+            or _SEC_ACCESSION.fullmatch(accn) is None
+        ):
+            errors.append(f"{code}:baseline_fact_accn")
+        baseline_start = iso_date(baseline_fact.get("start"))
+        baseline_end = iso_date(baseline_fact.get("end"))
+        if (
+            baseline_start is None
+            or baseline_end is None
+            or baseline_start >= baseline_end
+        ):
+            baseline_end = None
+            errors.append(f"{code}:baseline_fact_period")
+        if _finite_number(baseline_fact.get("value")):
+            baseline_raw = float(baseline_fact["value"])
+        else:
+            errors.append(f"{code}:baseline_fact_value")
+    if (
+        period_end is not None
+        and baseline_end is not None
+        and period_end <= baseline_end
+    ):
+        errors.append(f"{code}:period_order")
+
+    metric = row.get("metric")
+    metric = metric if isinstance(metric, Mapping) else {}
+    if metric.get("unit") != "currency":
+        errors.append(f"{code}:metric_unit")
+    baseline_value = metric.get("baseline_value")
+    if (
+        divisor_valid
+        and baseline_raw is not None
+        and _finite_number(baseline_value)
+    ):
+        expected = baseline_raw / divisor
+        if not math.isclose(
+            float(baseline_value),
+            expected,
+            rel_tol=SEC_XBRL_BASELINE_RELATIVE_TOLERANCE,
+            abs_tol=0.0,
+        ):
+            errors.append(f"{code}:baseline_value_mismatch")
+        elif expected != 0:
+            expectation = row.get("expectation")
+            expectation = (
+                expectation if isinstance(expectation, Mapping) else {}
+            )
+            bounds = (
+                [expectation.get("lower_bound"), expectation.get("upper_bound")]
+                if expectation.get("kind") == "range"
+                else []
+            )
+            for bound in bounds:
+                if not _finite_number(bound) or float(bound) == 0:
+                    continue
+                scale = abs(float(bound)) / abs(expected)
+                if not (
+                    1 / SEC_XBRL_BOUND_SCALE_FACTOR
+                    <= scale
+                    <= SEC_XBRL_BOUND_SCALE_FACTOR
+                ):
+                    errors.append(f"{code}:expectation_scale")
+                    break
+    return errors
+
+
 def _current_evidence_anchors(
     data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     cycle_id = _text(data.get("cycle_id"))
     anchors = {
@@ -88,7 +321,16 @@ def _current_evidence_anchors(
         if isinstance(row, Mapping)
         and (stage_id := _text(row.get("stage_id")))
     }
-    decision_anchor = f"cycle-stage:{cycle_id}:decision"
+    # A blocked cycle can end before its decision stage ever runs, so
+    # "cycle-stage:<cycle>:decision" is never persisted (#416). Fall back to
+    # the cycle receipt, which is always persisted before this is computed
+    # (see run_host_cycle.run_one), rather than anchoring to a record that
+    # does not exist.
+    decision_anchor = (
+        f"cycle-stage:{cycle_id}:decision"
+        if _decision_record(records, cycle_id) is not None
+        else f"cycle-receipt:{cycle_id}"
+    )
     anchors.update({
         f"finding:{finding_id}": decision_anchor
         for row in data.get("findings") or ()
@@ -443,36 +685,31 @@ def validate_forecast_registrations(
     # measurement event from being registered.
     registered_text = _registered_at(data)
     registered = _aware_timestamp(registered_text)
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     known_opportunities = _known_opportunity_ids(data, records)
     by_id, active_by_key, superseded = _known_forecasts(records)
+    resolution_applies = forecast_resolution_applies(data)
     seen_ids: set[str] = set()
     seen_keys: set[tuple[str, str, str, str]] = set()
     decision = data.get("decision")
     decision = decision if isinstance(decision, Mapping) else {}
     errors: list[str] = []
-    expected_fields = {
-        "forecast_id",
-        "opportunity_id",
-        "supersedes_forecast_id",
-        "thesis",
-        "metric",
-        "horizon",
-        "expectation",
-        "confidence_probability",
-        "benchmark",
-        "entry_context",
-        "risk_assumptions",
-        "portfolio_context",
-        "invalidation_condition",
-        "evidence",
-    }
+    expected_fields = set(FORECAST_REGISTRATION_FIELDS)
     for index, row in enumerate(registrations):
         if not isinstance(row, Mapping):
             errors.append(f"forecast_registration_invalid:{index}:object")
             continue
-        if set(row) != expected_fields:
+        row_fields = set(row)
+        if resolution_applies:
+            row_fields.discard("resolution")
+        if row_fields != expected_fields:
             errors.append(f"forecast_registration_invalid:{index}:fields")
+        if resolution_applies and row.get("resolution") is not None:
+            errors.extend(_validate_resolution(
+                row.get("resolution"),
+                row=row,
+                index=index,
+            ))
         forecast_id = _text(row.get("forecast_id"))
         if not forecast_id or _SAFE_ID.fullmatch(forecast_id) is None:
             errors.append(f"forecast_registration_invalid:{index}:id")
@@ -759,9 +996,16 @@ def persist_forecast_assessment(
             _text(item) for item in assessment.get("forecast_ids") or ()
         ],
     }
+    # A cycle blocked before its decision stage never persisted
+    # "cycle-stage:<cycle>:decision" (#416, qxyzq4playbook1); citing it
+    # left a dangling cause that cycle finalization refuses.
     caused_by = [
         f"cycle-receipt:{cycle_id}",
-        f"cycle-stage:{cycle_id}:decision",
+        *(
+            [f"cycle-stage:{cycle_id}:decision"]
+            if _decision_record(journal.read(), cycle_id) is not None
+            else []
+        ),
     ]
     _record, created = journal.append_idempotent(
         record_id=record_id,
@@ -861,13 +1105,10 @@ def _opportunity_context(
     }
 
 
-def _payload(
-    row: Mapping[str, Any],
-    *,
-    data: Mapping[str, Any],
+def _decision_anchor(
     records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
 ) -> dict[str, Any]:
-    cycle_id = _text(data.get("cycle_id"))
     decision_record = _decision_record(records, cycle_id)
     if decision_record is None:
         raise ValueError(f"forecast_decision_stage_missing:{cycle_id}")
@@ -882,6 +1123,26 @@ def _payload(
     )
     if not snapshot_hash:
         raise ValueError(f"forecast_snapshot_hash_missing:{cycle_id}")
+    return {
+        "cycle_id": cycle_id,
+        "status": decision_output.get("decision_status"),
+        "record_id": decision_record.get("record_id"),
+        "snapshot_hash": snapshot_hash,
+    }
+
+
+def _payload(
+    row: Mapping[str, Any],
+    *,
+    data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    anchor: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    cycle_id = _text(data.get("cycle_id"))
+    decision = (
+        dict(anchor) if anchor is not None
+        else _decision_anchor(records, cycle_id)
+    )
 
     opportunity_id = _text(row.get("opportunity_id"))
     registered_at = _registered_at(data)
@@ -904,9 +1165,29 @@ def _payload(
     )
     expectation = dict(row["expectation"])
     expectation["resolution_rule"] = _resolution_rule(expectation)
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(
+        data,
+        records if anchor is None else [
+            # The receipt says the decision stage never ran: findings stay
+            # anchored to the receipt even if a decision-stage record is
+            # appended later (a journal repair), so the payload a backfill
+            # pass recomputes never changes.
+            record for record in records
+            if record.get("record_id") != f"cycle-stage:{cycle_id}:decision"
+        ],
+    )
     evidence = [_text(ref) for ref in row.get("evidence") or ()]
+    resolution = (
+        row.get("resolution")
+        if forecast_resolution_applies(data)
+        else None
+    )
     return {
+        **(
+            {"resolution": copy.deepcopy(dict(resolution))}
+            if isinstance(resolution, Mapping)
+            else {}
+        ),
         "schema_version": FORECAST_SCHEMA_VERSION,
         "forecast_id": _text(row.get("forecast_id")),
         "cycle_id": cycle_id,
@@ -943,13 +1224,23 @@ def _payload(
         "evidence_record_ids": list(dict.fromkeys(
             anchors[ref] for ref in evidence
         )),
-        "decision": {
-            "cycle_id": cycle_id,
-            "status": decision_output.get("decision_status"),
-            "record_id": decision_record.get("record_id"),
-            "snapshot_hash": snapshot_hash,
-        },
+        "decision": decision,
     }
+
+
+def _decision_has_snapshot(
+    records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
+) -> bool:
+    record = _decision_record(records, cycle_id)
+    if record is None:
+        return False
+    output = record.get("payload", {}).get("output")
+    output = output if isinstance(output, Mapping) else {}
+    return bool(
+        _text(output.get("snapshot_hash"))
+        or _text(output.get("ex_ante_snapshot_hash"))
+    )
 
 
 def persist_forecast_registrations(
@@ -959,6 +1250,7 @@ def persist_forecast_registrations(
     *,
     all_records: Sequence[Mapping[str, Any]] = (),
 ) -> int:
+    data = forecast_persistence_view(data)
     registrations = data.get("forecast_registrations")
     if not isinstance(registrations, list) or not registrations:
         return 0
@@ -969,6 +1261,18 @@ def persist_forecast_registrations(
     }
     records = list(combined.values())
     cycle_id = _text(receipt.get("cycle_id"))
+    # runtime/admission_repair_cutover.py: after its cutover a cycle whose
+    # receipt lists the decision stage as not completed registers against
+    # the portfolio stage's ex-ante snapshot. Chosen from the receipt, so a
+    # decision-stage record appended later never changes the payload.
+    anchor = blocked_decision_anchor(data, receipt, records)
+    if anchor is None and not _decision_has_snapshot(records, cycle_id):
+        # qxyzq4playbook1 (2026-10-26): a blocked cycle never ran its
+        # decision stage, so there is no ex-ante snapshot to register a
+        # forecast against. Raising here left the receipt unfinalizable and
+        # froze the executor; a forecast without a decision is not
+        # registered (before the cutover above).
+        return 0
     existing = {
         _text(record.get("record_id")): record
         for record in records
@@ -982,7 +1286,9 @@ def persist_forecast_registrations(
         if prior is None:
             new_rows.append(row)
             continue
-        payload = _payload(row, data=data, records=records)
+        payload = _payload(
+            row, data=data, records=records, anchor=anchor,
+        )
         caused_by = [
             f"cycle-receipt:{cycle_id}",
             payload["decision"]["record_id"],
@@ -1023,7 +1329,9 @@ def persist_forecast_registrations(
     for row in new_rows:
         forecast_id = _text(row.get("forecast_id"))
         record_id = f"forecast:{forecast_id}"
-        payload = _payload(row, data=data, records=records)
+        payload = _payload(
+            row, data=data, records=records, anchor=anchor,
+        )
         caused_by = [
             receipt_id,
             payload["decision"]["record_id"],
@@ -1113,12 +1421,46 @@ def backfill_forecast_registrations(
     return added
 
 
+DUE_AHEAD = timedelta(hours=24)
+
+
+def forecast_due(item: Mapping[str, Any], now: datetime) -> bool:
+    """A forecast_ledger item the host measures now (NEXT_RUN
+    due_forecasts): open or overdue (never measured or unresolvable), not
+    scored by the Mac resolver, its
+    target_at at most DUE_AHEAD away and its observation window not
+    closed."""
+    if str(item.get("measurement_status") or "") not in {"open", "overdue"}:
+        return False
+    if str(item.get("measured_by") or "") == "mac_resolver":
+        return False
+
+    def aware(value: Any) -> datetime | None:
+        parsed = parse_iso_timestamp(value) if isinstance(value, str) \
+            else None
+        if parsed is None:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(
+            tzinfo=timezone.utc)
+
+    target_at = aware(item.get("target_at"))
+    deadline = aware(item.get("observation_deadline"))
+    return (target_at is not None and target_at <= now + DUE_AHEAD
+            and (deadline is None or deadline >= now))
+
+
 def forecast_ledger_summary(
     records: Sequence[Mapping[str, Any]],
     *,
     limit: int = MAX_FORECAST_FEEDBACK_ITEMS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    """The forecast ledger for FEEDBACK: counts over every forecast and the
+    newest ``limit`` items, every due one (``forecast_due``) among them
+    first. NEXT_RUN builds due_forecasts from these items, so a forecast
+    registered before the newest ``limit`` that is still due is never cut
+    (2026-10-30: forecast-qqy-q3-operating-margin-20261026-r1, the 13th
+    newest, was due and missing from due_forecasts)."""
     rows = _forecast_records(records)
     superseded = {
         _text(row["payload"].get("supersedes_forecast_id"))
@@ -1130,6 +1472,9 @@ def forecast_ledger_summary(
         for row in _ordered_records(records, "forecast_outcome")
         if _text(row["payload"].get("forecast_id"))
     }
+    from .forecast_sources import declared, source_issue, unresolvable_line
+
+    host_declared = declared(records)
     observed_now = now or datetime.now(timezone.utc)
     items = []
     for record in reversed(rows):
@@ -1144,18 +1489,44 @@ def forecast_ledger_summary(
             expectation if isinstance(expectation, Mapping) else {}
         )
         deadline = forecast_observation_deadline(payload)
-        if forecast_id in outcomes:
-            measurement_status = "measured"
-        elif deadline is not None and observed_now > deadline:
-            measurement_status = "overdue"
+        outcome = outcomes.get(forecast_id)
+        # runtime/forecast_sources.py: a frozen source that cannot resolve
+        # the forecast (the host's declaration, else the Mac's own check of
+        # the registration) makes it unresolvable, never a hit or a miss.
+        unresolvable = None
+        if outcome is None and forecast_id in host_declared:
+            unresolvable = {
+                "unresolvable_reason":
+                    host_declared[forecast_id].get("reason"),
+                "unresolvable_by": "host",
+            }
+        elif outcome is None and (issue := source_issue(payload)) is not None:
+            unresolvable = {"unresolvable_reason": issue[0],
+                            "unresolvable_by": "mac"}
+        if unresolvable is not None:
+            measurement_status = "unresolvable"
+        elif outcome is None:
+            measurement_status = (
+                "overdue"
+                if deadline is not None and observed_now > deadline
+                else "open"
+            )
+        elif _text(outcome.get("status")) in RESOLVER_UNRESOLVABLE_STATUSES:
+            measurement_status = "unresolvable"
         else:
-            measurement_status = "open"
+            measurement_status = "measured"
         items.append({
             "forecast_id": forecast_id,
             "registration_status": (
                 "superseded" if forecast_id in superseded else "active"
             ),
             "measurement_status": measurement_status,
+            **(unresolvable or {}),
+            **(
+                {"measured_by": "mac_resolver"}
+                if resolver_owned(payload)
+                else {}
+            ),
             "supersedes_forecast_id":
                 payload.get("supersedes_forecast_id"),
             "opportunity_id": payload.get("opportunity_id"),
@@ -1188,9 +1559,17 @@ def forecast_ledger_summary(
                 payload.get("invalidation_condition")
             ),
             "decision": payload.get("decision"),
-            "outcome": outcomes.get(forecast_id),
+            "outcome": _ledger_outcome(outcome),
         })
-    shown = items[:limit]
+    # Due items, then the source-unresolvable ones NEXT_RUN still lists,
+    # are never cut by the limit.
+    due = [row for row in items if forecast_due(row, observed_now)] + [
+        row for row in items if unresolvable_line(row, observed_now)]
+    rest = [row for row in items
+            if not any(row is item for item in due)]
+    source_invalid = [row for row in items if row.get("unresolvable_by")]
+    picked = [*due, *rest[:max(0, limit - len(due))]]
+    shown = [row for row in items if any(row is item for item in picked)]
     return {
         "total": len(rows),
         "open_count": sum(
@@ -1202,6 +1581,16 @@ def forecast_ledger_summary(
         "overdue_count": sum(
             1 for row in items if row["measurement_status"] == "overdue"
         ),
+        "unresolvable_count": sum(
+            1 for row in items
+            if row["measurement_status"] == "unresolvable"
+        ),
+        # Unresolvable for their frozen source: excluded from the matured
+        # calibration denominator, listed here.
+        "source_invalid_count": len(source_invalid),
+        "source_invalid": [
+            f"{row['forecast_id']} ({row['unresolvable_reason']}, "
+            f"{row['unresolvable_by']})" for row in source_invalid],
         "superseded_count": sum(
             1 for row in items
             if row["registration_status"] == "superseded"
@@ -1212,6 +1601,39 @@ def forecast_ledger_summary(
             "Immutable ex-ante numeric forecasts with frozen observation "
             "windows. Overdue forecasts remain visible in the matured "
             "denominator. Supersession does not erase measurement history, "
-            "and invalidation remains an observable outcome disposition."
+            "and invalidation remains an observable outcome disposition. "
+            "measured_by mac_resolver forecasts are scored by the Mac from "
+            "SEC XBRL; unresolvable means the Mac could not score the frozen "
+            "contract honestly (ambiguous or missing SEC facts, or results "
+            "public before registration) or its frozen source cannot "
+            "resolve it (unresolvable_reason), and is neither a hit nor a "
+            "miss."
         ),
+    }
+
+
+def _ledger_outcome(
+    outcome: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Host outcomes stay verbatim; resolver outcomes are projected so the
+    artifact/provenance bookkeeping does not crowd FEEDBACK."""
+    if outcome is None or outcome.get("provenance") != "mac_resolver":
+        return outcome
+    fact = outcome.get("selected_fact")
+    fact = fact if isinstance(fact, Mapping) else None
+    return {
+        "provenance": "mac_resolver",
+        "status": outcome.get("status"),
+        "observed_value": outcome.get("observed_value"),
+        "resolved_outcome": outcome.get("resolved_outcome"),
+        "selected_fact": (
+            {
+                key: fact.get(key)
+                for key in ("accn", "form", "filed", "start", "end", "val")
+            }
+            if fact is not None
+            else None
+        ),
+        "lateness_seconds": outcome.get("lateness_seconds"),
+        "artifact_sha256": outcome.get("artifact_sha256"),
     }

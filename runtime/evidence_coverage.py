@@ -4,6 +4,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from .account_attestation import (
+    ATTESTED_PRODUCERS as ACCOUNT_ATTESTATION_PRODUCERS,
+    ATTESTED_PORTFOLIO_FORBIDDEN_SNAPSHOT_FIELDS,
+    ATTESTED_SNAPSHOT_TARGETS,
+    attested_snapshot_value,
+    validate_attestation_shape,
+)
 from .tool_artifacts import (
     REDACTION_SENTINEL,
     canonical_json_bytes,
@@ -15,6 +22,32 @@ from .timestamps import effective_as_of, parse_iso_timestamp
 EVIDENCE_COVERAGE_SCHEMA_VERSION = 1
 EVIDENCE_COVERAGE_REQUIRED_FROM = datetime(
     2026, 9, 19, 4, 0, tzinfo=timezone.utc,
+)
+# Field names mirror runtime/semantic_candidate.py's
+# PORTFOLIO_POSITIONS_FIELD/PORTFOLIO_BALANCES_FIELD -- duplicated as
+# plain strings rather than imported, to keep evidence_coverage.py's only
+# dependency on cycle-data shape, not on the builder module.
+_PORTFOLIO_POSITIONS_FIELD = "portfolio_positions"
+_PORTFOLIO_BALANCES_FIELD = "portfolio_balances"
+_PORTFOLIO_FIELD_TARGETS = {
+    _PORTFOLIO_POSITIONS_FIELD: frozenset({"/snapshot/positions"}),
+    _PORTFOLIO_BALANCES_FIELD: frozenset({
+        "/snapshot/net_liquidation_value", "/snapshot/cash",
+    }),
+}
+# Rows a carried-forward /carry_forward/fields/<field> record must carry
+# (source_cycle_id + count for auditability, observed_at + reason for the
+# guards re-verifiable from this cycle's own data alone).
+_PORTFOLIO_CARRY_FORWARD_REQUIRED_KEYS = frozenset({
+    "source_cycle_id", "count", "observed_at", "reason",
+})
+# Same multi-key trade-timestamp lookup semantic_candidate.py uses when it
+# first checks this guard at build time; duplicated rather than imported
+# to keep evidence_coverage.py's only dependency on tool call shape, not
+# on the builder module.
+_TRADE_TIMESTAMP_KEYS = (
+    "trade_time", "execution_time", "executed_at", "fill_time",
+    "time", "timestamp", "trans_time",
 )
 EVIDENCE_PRODUCERS = frozenset({
     "portfolio",
@@ -131,6 +164,170 @@ def _market_session_call_ids(data: Mapping[str, Any]) -> set[str]:
     return ids
 
 
+def _market_sessions_all_closed(data: Mapping[str, Any]) -> bool:
+    sessions = data.get("market_sessions")
+    markets = [
+        market
+        for market in (
+            sessions.get("markets") if isinstance(sessions, Mapping) else None
+        ) or ()
+        if isinstance(market, Mapping)
+    ]
+    return bool(markets) and all(
+        market.get("is_open") is False for market in markets
+    )
+
+
+def _parse_aware(value: Any) -> datetime | None:
+    parsed = parse_iso_timestamp(value)
+    if parsed is None or parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _portfolio_carry_forward_record(
+    data: Mapping[str, Any],
+    *,
+    field: str,
+) -> Mapping[str, Any] | None:
+    """The ``carry_forward.fields.<field>`` record, if this cycle has
+    one. Narrow, explicit lookup -- never used to widen any OTHER
+    producer's or field's requirement."""
+    carry_forward = data.get("carry_forward")
+    if not isinstance(carry_forward, Mapping):
+        return None
+    fields = carry_forward.get("fields")
+    if not isinstance(fields, Mapping):
+        return None
+    record = fields.get(field)
+    return record if isinstance(record, Mapping) else None
+
+
+def _portfolio_carry_forward_issues(record: Mapping[str, Any]) -> list[str]:
+    """Structural integrity of the carry-forward record itself, so the
+    exemption below is auditable rather than a blank check."""
+    missing = sorted(_PORTFOLIO_CARRY_FORWARD_REQUIRED_KEYS - set(record))
+    if missing:
+        return [f"portfolio_carry_forward_record_incomplete:{k}" for k in missing]
+    issues = []
+    source_cycle_id = record.get("source_cycle_id")
+    if not isinstance(source_cycle_id, str) or not source_cycle_id.strip():
+        issues.append("portfolio_carry_forward_source_cycle_id_invalid")
+    if parse_iso_timestamp(record.get("observed_at")) is None:
+        issues.append("portfolio_carry_forward_observed_at_invalid")
+    count = record.get("count")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        issues.append("portfolio_carry_forward_count_invalid")
+    reason = record.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        issues.append("portfolio_carry_forward_reason_invalid")
+    return issues
+
+
+def _portfolio_carry_forward_reverify(
+    data: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    field: str,
+) -> list[str]:
+    """Defense-in-depth re-check, from THIS cycle's own data alone, of the
+    carry-forward guards evidence_coverage can verify without a journal
+    lookup: for balances, every market must be closed (the same hard
+    rule the builder enforces before it will even attempt a balances
+    carry); for both fields, the prior observation's age against this
+    cycle's own market status (72h closed / 24h open for positions, 72h
+    for balances); and no trade at/after the prior observation. The one
+    guard this CANNOT re-derive from data alone is whether a genuinely
+    finalized/accepted prior cycle actually produced this snapshot --
+    that is a journal-only check the builder already made; that trust
+    boundary already covers market_scout_report/research_agenda
+    carry-forward the same way, so it is not widened here.
+    """
+    issues = []
+    all_closed = _market_sessions_all_closed(data)
+    if field == _PORTFOLIO_BALANCES_FIELD and not all_closed:
+        issues.append("portfolio_carry_forward_balances_market_open")
+
+    prior_observed = _parse_aware(record.get("observed_at"))
+    cycle_as_of = _parse_aware(effective_as_of(data))
+    if prior_observed is not None and cycle_as_of is not None:
+        if field == _PORTFOLIO_POSITIONS_FIELD:
+            max_age_hours = 72 if all_closed else 24
+        else:
+            max_age_hours = 72
+        age_seconds = (cycle_as_of - prior_observed).total_seconds()
+        if age_seconds < 0 or age_seconds > max_age_hours * 3600:
+            issues.append("portfolio_carry_forward_prior_too_old")
+
+    if prior_observed is None:
+        return issues
+    snapshot = data.get("snapshot")
+    trades = snapshot.get("trades") if isinstance(snapshot, Mapping) else None
+    if trades is None:
+        issues.append("portfolio_carry_forward_trades_unverifiable")
+        return issues
+    trade_rows = (
+        trades if isinstance(trades, list) else ([trades] if trades else [])
+    )
+    for row in trade_rows:
+        if not isinstance(row, Mapping):
+            continue
+        observed_at = None
+        for key in _TRADE_TIMESTAMP_KEYS:
+            candidate = row.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                observed_at = candidate.strip()
+                break
+        trade_time = (
+            parse_iso_timestamp(observed_at)
+            if observed_at is not None
+            else None
+        )
+        if observed_at is None or trade_time is None:
+            issues.append("portfolio_carry_forward_trades_unverifiable")
+            break
+        if trade_time >= prior_observed:
+            issues.append("portfolio_carry_forward_trades_since_prior")
+            break
+    return issues
+
+
+def _attested_snapshot_errors(
+    producer: str, data: Mapping[str, Any], result: Any,
+) -> list[str]:
+    """Equivalent of the exact-projection-match check above, for a producer
+    whose evidence this cycle is a host_attestation (#416) rather than a
+    raw connector_response: the snapshot must equal the attestation's own
+    value exactly, and an attested portfolio must never ALSO carry the raw
+    net_liquidation_value/cash fields the attestation deliberately omits.
+    """
+    errors: list[str] = []
+    if producer == "portfolio":
+        for field in ATTESTED_PORTFOLIO_FORBIDDEN_SNAPSHOT_FIELDS:
+            try:
+                json_pointer_value(data, f"/snapshot/{field}")
+            except (KeyError, ValueError):
+                continue
+            errors.append(
+                f"account_attestation_invalid:portfolio:"
+                f"raw_value_present:{field}"
+            )
+    for target_path in ATTESTED_SNAPSHOT_TARGETS[producer]:
+        attested_value = attested_snapshot_value(target_path, result)
+        try:
+            actual = json_pointer_value(data, target_path)
+        except (KeyError, ValueError):
+            errors.append(
+                f"evidence_projection_missing:{producer}:{target_path}"
+            )
+            continue
+        if not _same_value(actual, attested_value):
+            errors.append(
+                f"account_attestation_invalid:{producer}:snapshot_conflict"
+            )
+    return errors
+
+
 def validate_evidence_coverage(
     data: Mapping[str, Any],
     *,
@@ -154,6 +351,17 @@ def validate_evidence_coverage(
     captured: dict[str, set[str]] = {}
     targets: dict[str, set[str]] = {}
     market_ids = _market_session_call_ids(data)
+    # host_attestation bookkeeping (#416): the attestation result captured
+    # per producer (last one wins -- a genuine duplicate-with-different-
+    # value conflict is visible as a snapshot_conflict/mismatch below), and
+    # which producers ALSO carry a raw connector_response row this cycle
+    # (refused as ambiguous; see account_attestation_invalid:*:mixed_origin
+    # below). The builder in semantic_candidate.py already refuses this
+    # combination before a candidate is ever canonical, but this validator
+    # also runs standalone against already-canonical schema-v4 data that
+    # never passed through that builder.
+    attested_results: dict[str, Any] = {}
+    raw_origin_producers: set[str] = set()
     for index, wrapper in enumerate(calls):
         prefix = f"evidence_call_invalid:{index}"
         if not isinstance(wrapper, Mapping):
@@ -198,6 +406,20 @@ def validate_evidence_coverage(
             if projection is not None:
                 errors.append(f"{prefix}:host_summary_projection")
             continue
+        if origin == "host_attestation":
+            if projection is not None:
+                errors.append(f"{prefix}:host_attestation_projection")
+            if producer in ACCOUNT_ATTESTATION_PRODUCERS:
+                attested_results[producer] = call.get("result")
+                errors.extend(
+                    f"account_attestation_invalid:{producer}:{reason}"
+                    for reason in validate_attestation_shape(
+                        producer, call.get("result"),
+                    )
+                )
+            continue
+        if producer in ACCOUNT_ATTESTATION_PRODUCERS:
+            raw_origin_producers.add(producer)
         if not isinstance(projection, Mapping):
             errors.append(f"{prefix}:projection")
             continue
@@ -241,9 +463,35 @@ def validate_evidence_coverage(
                 errors.append(f"{binding_prefix}:mismatch")
             targets.setdefault(producer, set()).add(target_path)
 
+    errors.extend(
+        f"account_attestation_invalid:{producer}:mixed_origin"
+        for producer in sorted(set(attested_results) & raw_origin_producers)
+    )
+
     if required:
         required_producers = _required_producers(data)
+        positions_carried = _portfolio_carry_forward_record(
+            data, field=_PORTFOLIO_POSITIONS_FIELD,
+        )
+        balances_carried = _portfolio_carry_forward_record(
+            data, field=_PORTFOLIO_BALANCES_FIELD,
+        )
+        exempt_targets: set[str] = set()
+        if positions_carried is not None:
+            exempt_targets |= _PORTFOLIO_FIELD_TARGETS[_PORTFOLIO_POSITIONS_FIELD]
+        if balances_carried is not None:
+            exempt_targets |= _PORTFOLIO_FIELD_TARGETS[_PORTFOLIO_BALANCES_FIELD]
+        portfolio_all_targets = (
+            _PORTFOLIO_FIELD_TARGETS[_PORTFOLIO_POSITIONS_FIELD]
+            | _PORTFOLIO_FIELD_TARGETS[_PORTFOLIO_BALANCES_FIELD]
+        )
+        portfolio_producer_exempt = (
+            "portfolio" not in captured
+            and portfolio_all_targets <= exempt_targets
+        )
         for producer in sorted(required_producers - set(captured)):
+            if producer == "portfolio" and portfolio_producer_exempt:
+                continue
             errors.append(f"evidence_producer_missing:{producer}")
         required_targets = _required_targets(data)
         for producer in sorted(required_producers):
@@ -257,10 +505,52 @@ def validate_evidence_coverage(
                         "market_session_evidence_tool_call_id_unresolved"
                     )
                 continue
+            if producer in attested_results:
+                # The attested-or-raw disagreement was already reported
+                # above as mixed_origin; either way, the generic projection
+                # -based required-targets check below does not apply to an
+                # attested row (it never carries a projection at all).
+                if producer not in raw_origin_producers:
+                    errors.extend(_attested_snapshot_errors(
+                        producer, data, attested_results[producer],
+                    ))
+                continue
             missing = (
                 required_targets.get(producer, set())
                 - targets.get(producer, set())
             )
+            if producer == "portfolio":
+                errors.extend(
+                    f"evidence_projection_missing:{producer}:{path}"
+                    for path in sorted(missing - exempt_targets)
+                )
+                positions_targets = _PORTFOLIO_FIELD_TARGETS[
+                    _PORTFOLIO_POSITIONS_FIELD
+                ]
+                if positions_carried is not None and (missing & positions_targets):
+                    errors.extend(
+                        _portfolio_carry_forward_issues(positions_carried)
+                    )
+                    errors.extend(
+                        _portfolio_carry_forward_reverify(
+                            data, positions_carried,
+                            field=_PORTFOLIO_POSITIONS_FIELD,
+                        )
+                    )
+                balances_targets = _PORTFOLIO_FIELD_TARGETS[
+                    _PORTFOLIO_BALANCES_FIELD
+                ]
+                if balances_carried is not None and (missing & balances_targets):
+                    errors.extend(
+                        _portfolio_carry_forward_issues(balances_carried)
+                    )
+                    errors.extend(
+                        _portfolio_carry_forward_reverify(
+                            data, balances_carried,
+                            field=_PORTFOLIO_BALANCES_FIELD,
+                        )
+                    )
+                continue
             errors.extend(
                 f"evidence_projection_missing:{producer}:{path}"
                 for path in sorted(missing)

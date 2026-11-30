@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -365,6 +366,32 @@ class ToolArtifactTests(unittest.TestCase):
         )
         return self.journal.read(), next(iter(specs.values()))
 
+    def test_host_attestation_row_needs_no_artifact(self):
+        records, _spec = self.persisted_artifact_records()
+        records = copy.deepcopy(records)
+        index = next(
+            record for record in records
+            if record["record_type"] == "tool_provenance"
+        )
+        row = index["payload"]["calls"][0]
+        row.update({
+            "result_origin": "host_attestation",
+            "artifact_ref": None,
+            "artifact_byte_length": 0,
+        })
+        self.assertEqual(
+            verify_artifact_records(records, profile_root=self.root),
+            [],
+        )
+        row["artifact_byte_length"] = 5
+        self.assertTrue(any(
+            error.endswith(":host_attestation_has_artifact")
+            for error in verify_artifact_records(
+                records,
+                profile_root=self.root,
+            )
+        ))
+
     def test_artifact_tampering_and_missing_files_are_detected(self):
         records, spec = self.persisted_artifact_records()
         self.assertEqual(
@@ -467,6 +494,7 @@ class ToolArtifactTests(unittest.TestCase):
 
     def test_artifact_reference_is_profile_scoped(self):
         records, _ = self.persisted_artifact_records()
+        records = copy.deepcopy(records)
         payload = records[-1]["payload"]
         payload["calls"][0]["artifact_ref"] = (
             "profile://0000000000000000/tool-artifacts/sha256/"
@@ -486,3 +514,15 @@ class ToolArtifactTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CredentialValueBoundaryTests(unittest.TestCase):
+    def test_word_ending_in_sk_is_not_an_api_key(self):
+        from runtime.tool_artifacts import _credential_paths
+        ids = ["finding:tree-regime-earnings-volatility-risk-premium-20261025T200111Z"]
+        self.assertEqual(_credential_paths({"evidence": ids}), set())
+
+    def test_real_token_shapes_are_still_detected(self):
+        from runtime.tool_artifacts import _credential_paths
+        value = {"a": "sk-abcdefghijklmnop1234", "b": "token ghp_" "abcdefghijklmnopqrstuv12"}
+        self.assertEqual(_credential_paths(value), {"/a", "/b"})

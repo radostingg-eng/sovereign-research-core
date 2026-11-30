@@ -1,9 +1,13 @@
+import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from .accepted_inputs import input_fingerprint
+from . import audit_store, input_artifacts
+from .accepted_inputs import canonical_input_sha256, input_fingerprint
 from .audit_store import AuditJournal
 from .host_input_validator import validate_path
 from .integrity import check_input_artifact_orphans
@@ -12,6 +16,7 @@ from .input_artifacts import (
     OUT_OF_LINE_RESULT_THRESHOLD_BYTES,
     input_document_from_value,
     load_input_data,
+    load_input_document,
 )
 from .run_host_cycle import run_one
 from .test_run_host_cycle import v4_post_effective_full_cycle
@@ -30,12 +35,7 @@ def reference(content):
     }
 
 
-class InputArtifactReferenceTests(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="input-artifacts-"))
-        self.input_dir = self.root / "host_input"
-        self.input_dir.mkdir()
-
+class _ArtifactFixture:
     def store(self, content):
         encoded = canonical_json_bytes(content)
         digest = content_sha256(encoded)
@@ -78,6 +78,13 @@ class InputArtifactReferenceTests(unittest.TestCase):
             "cognitive_stages": [],
         }
 
+
+class InputArtifactReferenceTests(_ArtifactFixture, unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="input-artifacts-"))
+        self.input_dir = self.root / "host_input"
+        self.input_dir.mkdir()
+
     def test_reference_hydrates_but_identity_stays_reference_only(self):
         body = {"body": "x" * OUT_OF_LINE_RESULT_THRESHOLD_BYTES}
         _path, ref = self.store(body)
@@ -99,6 +106,20 @@ class InputArtifactReferenceTests(unittest.TestCase):
         self.assertEqual(
             input_fingerprint(document.hydrated),
             input_fingerprint(document.normalized),
+        )
+
+    def test_small_reference_uses_the_same_identity_as_inline_content(self):
+        body = {"body": "small connector response"}
+        _path, ref = self.store(body)
+        document = input_document_from_value(
+            self.data(ref),
+            profile_root=self.root,
+        )
+
+        self.assertEqual(document.normalized, self.data(body))
+        self.assertEqual(
+            input_fingerprint(document.hydrated),
+            input_fingerprint(self.data(body)),
         )
 
     def test_large_inline_result_is_refused_before_receipt(self):
@@ -288,6 +309,7 @@ class InputArtifactReferenceTests(unittest.TestCase):
         if not paths:
             self.skipTest("profile input corpus unavailable")
         checked = 0
+        inline_checked = 0
         malformed = 0
         for path in paths:
             if path.name == "FEEDBACK.json":
@@ -303,12 +325,198 @@ class InputArtifactReferenceTests(unittest.TestCase):
                     profile_root=root,
                 )
                 self.assertEqual(
-                    input_fingerprint(raw),
                     input_fingerprint(document.hydrated),
+                    input_fingerprint(document.normalized),
+                    msg=path.name,
                 )
+                if not document.references:
+                    self.assertEqual(
+                        input_fingerprint(raw),
+                        input_fingerprint(document.hydrated),
+                        msg=path.name,
+                    )
+                    inline_checked += 1
                 checked += 1
         self.assertGreater(checked, 0)
+        self.assertGreater(inline_checked, 0)
         self.assertGreaterEqual(malformed, 1)
+
+
+def _second_resolution_key(st):
+    """A stat key from a filesystem that only stores whole seconds."""
+    second = 1_000_000_000
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns // second * second,
+        0,
+    )
+
+
+class InputCacheTests(_ArtifactFixture, unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="input-cache-"))
+        self.input_dir = self.root / "host_input"
+        self.input_dir.mkdir()
+
+    def write_input(self, value, name="cycle.json"):
+        path = self.input_dir / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def assert_same_as_uncached(self, document, path):
+        expected = input_document_from_value(
+            json.loads(path.read_text(encoding="utf-8")),
+            profile_root=self.root,
+        )
+        for field in ("raw", "hydrated", "normalized", "references"):
+            self.assertEqual(
+                getattr(document, field),
+                getattr(expected, field),
+                field,
+            )
+        self.assertEqual(
+            canonical_input_sha256(document.hydrated),
+            canonical_input_sha256(expected.hydrated),
+        )
+
+    def test_repeated_loads_share_one_read_only_document(self):
+        path = self.write_input(self.data({"inline": True}))
+
+        first = load_input_document(path)
+        second = load_input_document(path)
+
+        self.assertIs(first, second)
+        self.assert_same_as_uncached(first, path)
+        call = first.hydrated["research"][0]["tool_calls"][0]
+        with self.assertRaisesRegex(TypeError, "read-only"):
+            first.hydrated["cycle_id"] = "changed"
+        with self.assertRaisesRegex(TypeError, "read-only"):
+            call["result"].update(changed=True)
+        with self.assertRaisesRegex(TypeError, "read-only"):
+            first.hydrated["research"].append({})
+        private = copy.deepcopy(first.hydrated)
+        private["research"][0]["tool_calls"][0]["result"]["inline"] = False
+        self.assertIs(type(private["research"]), list)
+        self.assertEqual(
+            load_input_data(path)["research"][0]["tool_calls"][0]["result"],
+            {"inline": True},
+        )
+
+    def test_referenced_document_matches_the_uncached_builder(self):
+        body = {"body": "x" * OUT_OF_LINE_RESULT_THRESHOLD_BYTES}
+        _artifact, ref = self.store(body)
+        path = self.write_input(self.data(ref))
+
+        document = load_input_document(path)
+
+        self.assertIs(load_input_document(path), document)
+        self.assert_same_as_uncached(document, path)
+        self.assertEqual(
+            document.hydrated["research"][0]["tool_calls"][0]["result"],
+            body,
+        )
+
+    def test_rewritten_input_is_reloaded(self):
+        path = self.write_input(self.data({"version": 1}))
+        first = load_input_data(path)
+        first_identity = canonical_input_sha256(first)
+
+        path.write_text(
+            json.dumps(self.data({"version": 2, "longer": True})),
+            encoding="utf-8",
+        )
+
+        second = load_input_data(path)
+        self.assertEqual(
+            second["research"][0]["tool_calls"][0]["result"]["version"],
+            2,
+        )
+        self.assertNotEqual(canonical_input_sha256(second), first_identity)
+        self.assertEqual(canonical_input_sha256(first), first_identity)
+
+    def test_same_tick_same_size_rewrite_is_caught_by_byte_compare(self):
+        path = self.write_input(self.data({"version": 1}))
+        with mock.patch.object(
+            audit_store, "_stat_key", _second_resolution_key,
+        ), mock.patch.object(
+            input_artifacts, "_stat_key", _second_resolution_key,
+        ):
+            stat = path.stat()
+            load_input_data(path)
+            path.write_text(
+                json.dumps(self.data({"version": 2})),
+                encoding="utf-8",
+            )
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(
+                _second_resolution_key(path.stat()),
+                _second_resolution_key(stat),
+            )
+
+            reloaded = load_input_data(path)
+
+        self.assertEqual(
+            reloaded["research"][0]["tool_calls"][0]["result"]["version"],
+            2,
+        )
+
+    def test_artifact_changes_after_caching_fail_like_before(self):
+        body = {"body": "x" * OUT_OF_LINE_RESULT_THRESHOLD_BYTES}
+        artifact, ref = self.store(body)
+        path = self.write_input(self.data(ref))
+        load_input_document(path)
+        content = artifact.read_bytes()
+
+        artifact.unlink()
+        with self.assertRaisesRegex(InputArtifactError, "input_artifact_missing"):
+            load_input_document(path)
+
+        artifact.write_bytes(content[:-1] + b" ")
+        with self.assertRaisesRegex(
+            InputArtifactError, "input_artifact_hash_mismatch",
+        ):
+            load_input_document(path)
+
+        actual = artifact.with_suffix(".actual")
+        actual.write_bytes(content)
+        artifact.unlink()
+        artifact.symlink_to(actual)
+        with self.assertRaisesRegex(
+            InputArtifactError, "input_artifact_symlink_forbidden",
+        ):
+            load_input_document(path)
+
+        artifact.unlink()
+        artifact.write_bytes(content)
+        self.assert_same_as_uncached(load_input_document(path), path)
+
+    def test_errors_are_the_uncached_errors(self):
+        not_object = self.input_dir / "list.json"
+        not_object.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "host_input_not_an_object"):
+            load_input_data(not_object)
+
+        broken = self.input_dir / "broken.json"
+        broken.write_text('{"a": 1,\r\n "b": }', encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError) as caught:
+            load_input_data(broken)
+        with self.assertRaises(json.JSONDecodeError) as expected:
+            json.loads(broken.read_text(encoding="utf-8"))
+        self.assertEqual(str(caught.exception), str(expected.exception))
+
+        large = self.write_input(
+            self.data({"body": "x" * OUT_OF_LINE_RESULT_THRESHOLD_BYTES}),
+            name="large.json",
+        )
+        with self.assertRaisesRegex(
+            InputArtifactError, "large_tool_result_requires_artifact_ref",
+        ):
+            load_input_data(large)
+
+        with self.assertRaises(FileNotFoundError):
+            load_input_data(self.input_dir / "missing.json")
 
 
 if __name__ == "__main__":

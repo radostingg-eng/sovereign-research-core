@@ -57,7 +57,7 @@ publish_pending() {
     git status --porcelain=v1 --untracked-files=all |
       sed 's/^...//' |
       grep -Ev \
-        '^(audit/|tool_artifacts/|research_inbox/|host_input/FEEDBACK\.json$|runs/SCHEDULE_EVENTS\.jsonl(\.lock)?$)' \
+        '^(audit/|tool_artifacts/|research_inbox/|host_input/FEEDBACK\.json$|host_input/NEXT_RUN\.json$|theses/[A-Z0-9][A-Z0-9.]{0,11}\.md$|runs/SCHEDULE_EVENTS\.jsonl(\.lock)?$)' \
         || true
   )"
   if [ -n "$unexpected" ]; then
@@ -73,8 +73,15 @@ publish_pending() {
   if [ -f host_input/FEEDBACK.json ]; then
     git add host_input/FEEDBACK.json
   fi
+  if [ -f host_input/NEXT_RUN.json ]; then
+    git add host_input/NEXT_RUN.json
+  fi
   if [ -d research_inbox ]; then
     git add -A research_inbox/
+  fi
+  # Thesis versions rendered from the journal (runtime/theses.py).
+  if [ -d theses ]; then
+    git add -A theses/
   fi
   if [ -f runs/SCHEDULE_EVENTS.jsonl ]; then
     git add runs/SCHEDULE_EVENTS.jsonl

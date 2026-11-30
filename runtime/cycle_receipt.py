@@ -6,13 +6,15 @@ in the host-supplied execution list, and it never submits brokerage orders.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
 from typing import Any, Iterable, Mapping, Sequence
 
 from .engine import hash_record
-from .schema_versions import SUPPORTED_FULL_CYCLE_VERSIONS
+from .decision_change_conditions import CONDITION_FIELDS, REVIEW_FIELDS, ALLOWED_REVIEW_STATUSES
+from .schema_versions import SUPPORTED_HOST_INPUT_VERSIONS
 from .self_improvement import MUTATION_PROPOSAL_STATUSES
 
 REQUIRED_FIELDS = frozenset({
@@ -30,8 +32,18 @@ ALLOWED_STAGE_STATUS = frozenset({"completed", "blocked", "skipped", "failed"})
 ALLOWED_DECISIONS = frozenset({"blocked", "wait", "researching", "experiment", "recommended"})
 ALLOWED_RECEIPT_STATUS = frozenset({"completed", "blocked", "failed"})
 ALLOWED_EVIDENCE_COMPLETENESS = frozenset({"complete", "partial"})
+# The cloud writers that take over only while the Mac primary is silent
+# (docs/ALWAYS_ON.md, docs/ALWAYS_ON_AZURE.md). They have no private book.
+FALLBACK_EXECUTOR_ORIGINS = frozenset({"github_fallback", "azure_fallback"})
+# The GitHub Actions event executor, the primary of a deployment without a
+# Mac (docs/NO_MAC_DEPLOYMENT.md).
+EVENT_EXECUTOR_ORIGIN = "github_event"
+# Every writer that is not the Mac. None has a private book or a Flex spool,
+# so NEXT_RUN discloses the book as stale for all of them, and none counts
+# toward the Mac primary's streak.
+CLOUD_EXECUTOR_ORIGINS = FALLBACK_EXECUTOR_ORIGINS | {EVENT_EXECUTOR_ORIGIN}
 ALLOWED_EXECUTOR_ORIGINS = frozenset({
-    "local_primary", "github_fallback", "manual",
+    "local_primary", "manual", *CLOUD_EXECUTOR_ORIGINS,
 })
 FINALIZATION_SCHEMA_VERSION = 1
 
@@ -50,6 +62,7 @@ ALLOWED_MODES = frozenset({
     "maintenance",
     # Host-execution paths from before the host_input bridge.
     "production-host-full-cycle",
+    "production-host-work-session",
     "production-host-validation",
     "production-host-fail-closed",
     # End-to-end exercises.
@@ -95,6 +108,7 @@ def _parse_ts(value: str) -> datetime:
 # in the receipt and auditable, which silent absence never was.
 REQUIRED_STAGE_MODES = frozenset({
     "production", "host_input_replay", "production-host-full-cycle",
+    "production-host-work-session",
 })
 
 
@@ -282,9 +296,29 @@ def validate_receipt(receipt: Mapping[str, Any]) -> list[str]:
         if (
             isinstance(version, bool)
             or not isinstance(version, int)
-            or version not in SUPPORTED_FULL_CYCLE_VERSIONS
+            or version not in SUPPORTED_HOST_INPUT_VERSIONS
         ):
             errors.append("invalid_host_input_schema_version")
+    from .host_work import is_host_work, validate_host_work
+
+    if is_host_work(receipt):
+        work = receipt.get("host_work")
+        work = work if isinstance(work, Mapping) else {}
+        errors.extend(validate_host_work(
+            {
+                **receipt,
+                "decision": {
+                    "status": receipt.get("decision_status"),
+                    "rationale": work.get("result"),
+                },
+            },
+            check_resume=False,
+            check_evidence=False,
+        ))
+        if receipt.get("mode") != "production-host-work-session":
+            errors.append("host_work_receipt_mode")
+        if work.get("status") == "blocked" and receipt.get("status") == "completed":
+            errors.append("host_work_blocked_cannot_complete")
     if "corrects_candidate_id" in receipt:
         corrects_candidate_id = receipt["corrects_candidate_id"]
         if (
@@ -296,6 +330,57 @@ def validate_receipt(receipt: Mapping[str, Any]) -> list[str]:
             )
         ):
             errors.append("invalid_corrects_candidate_id")
+    if "decision_change_conditions" in receipt:
+        conditions = receipt["decision_change_conditions"]
+        if not isinstance(conditions, list) or not 1 <= len(conditions) <= 8:
+            errors.append("invalid_decision_change_conditions")
+        else:
+            seen_ids = set()
+            for index, row in enumerate(conditions):
+                if not isinstance(row, Mapping):
+                    errors.append(
+                        f"invalid_decision_change_condition:{index}")
+                    continue
+                if set(row) != CONDITION_FIELDS:
+                    errors.append(
+                        f"invalid_decision_change_condition_fields:{index}")
+                condition_id = row.get("id")
+                if (
+                    not isinstance(condition_id, str)
+                    or not condition_id.strip()
+                    or condition_id in seen_ids
+                ):
+                    errors.append(
+                        f"invalid_decision_change_condition_id:{index}")
+                else:
+                    seen_ids.add(condition_id)
+    if "decision_change_condition_reviews" in receipt:
+        reviews = receipt["decision_change_condition_reviews"]
+        if not isinstance(reviews, list) or len(reviews) > 8:
+            errors.append("invalid_decision_change_condition_reviews")
+        else:
+            seen_ids = set()
+            for index, row in enumerate(reviews):
+                if not isinstance(row, Mapping):
+                    errors.append(
+                        f"invalid_decision_change_condition_review:{index}")
+                    continue
+                if set(row) != REVIEW_FIELDS:
+                    errors.append(
+                        f"invalid_decision_change_condition_review_fields:{index}")
+                condition_id = row.get("condition_id")
+                if (
+                    not isinstance(condition_id, str)
+                    or not condition_id.strip()
+                    or condition_id in seen_ids
+                ):
+                    errors.append(
+                        f"invalid_decision_change_condition_review_id:{index}")
+                else:
+                    seen_ids.add(condition_id)
+                if row.get("status") not in ALLOWED_REVIEW_STATUSES:
+                    errors.append(
+                        f"invalid_decision_change_condition_review_status:{index}")
     if "decision_repetition" in receipt:
         repetition = receipt["decision_repetition"]
         if not isinstance(repetition, Mapping):
@@ -460,7 +545,16 @@ def build_receipt(*, cycle_id: str, run_id: str, started_at: str,
                   evidence_completeness: str | None = None,
                   evidence_advisories: Iterable[str] = (),
                   decision_repetition: Mapping[str, Any] | None = None,
+                  decision_change_conditions: Iterable[Mapping[str, Any]] | None = None,
+                  decision_change_condition_reviews: Iterable[Mapping[str, Any]] | None = None,
                   executor_provenance: Mapping[str, Any] | None = None,
+                  admission_warnings: Iterable[str] | None = None,
+                  admission_quarantine: Iterable[Mapping[str, Any]] | None = None,
+                  admission_retained: Mapping[str, Mapping[str, int]] | None = None,
+                  host_work: Mapping[str, Any] | None = None,
+                  research_delivery: Mapping[str, Any] | None = None,
+                  runtime_identity: Mapping[str, Any] | None = None,
+                  host_run_metrics: Mapping[str, Any] | None = None,
                   ) -> dict[str, Any]:
     receipt = {
         "cycle_id": cycle_id,
@@ -500,8 +594,51 @@ def build_receipt(*, cycle_id: str, run_id: str, started_at: str,
         ))
     if decision_repetition is not None:
         receipt["decision_repetition"] = dict(decision_repetition)
+    if decision_change_conditions is not None:
+        receipt["decision_change_conditions"] = [
+            dict(row) for row in decision_change_conditions
+        ]
+    if decision_change_condition_reviews is not None:
+        receipt["decision_change_condition_reviews"] = [
+            dict(row) for row in decision_change_condition_reviews
+        ]
     if executor_provenance is not None:
         receipt["executor_provenance"] = dict(executor_provenance)
+    # Warn-and-continue admission (operator decision 2026-10-13): a cycle
+    # whose only refusal-grade errors were research-quality/governance
+    # bookkeeping still completes, carrying every such warning and whatever
+    # optional row was quarantined so the host can fix all of it in one
+    # pass. Omitted entirely (not even empty lists) when nothing was warned,
+    # so existing receipts with neither field stay bit-for-bit unaffected.
+    if admission_warnings:
+        receipt["admission_warnings"] = sorted(
+            {str(value) for value in admission_warnings}
+        )
+    if admission_quarantine:
+        receipt["admission_quarantine"] = [
+            dict(row) for row in admission_quarantine
+        ]
+    if admission_retained:
+        receipt["admission_retained"] = {
+            str(section): {
+                "intended": int(counts["intended"]),
+                "retained": int(counts["retained"]),
+            }
+            for section, counts in admission_retained.items()
+        }
+    if host_work is not None:
+        receipt["host_work"] = dict(host_work)
+    if research_delivery is not None:
+        receipt["research_delivery"] = dict(research_delivery)
+    # Executor observations (runtime/run_observations.py). Omitted when not
+    # supplied, so receipts written without an executor origin stay
+    # unchanged; deliberately not validated, because validate_receipt also
+    # vets the predecessor before every cycle and an observation must never
+    # be able to block one.
+    if runtime_identity is not None:
+        receipt["runtime_identity"] = deepcopy(dict(runtime_identity))
+    if host_run_metrics is not None:
+        receipt["host_run_metrics"] = deepcopy(dict(host_run_metrics))
     errors = validate_receipt(receipt)
     # Enforced at construction rather than in validate_receipt: a new receipt
     # for a portfolio-affecting cycle CAN declare its plan, while one already

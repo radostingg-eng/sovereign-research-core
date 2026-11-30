@@ -7,11 +7,14 @@ from collections import Counter
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
+from .candidate_agenda_cutover import candidate_agenda_delta_applies
 from .market_scout import market_scout_report
+from .market_scout_cutover import market_scout_report_omitted
 from .opportunity_ledger import (
     TERMINAL_STATES,
     opportunity_ledger_summary,
 )
+from .research_agenda_cutover import research_agenda_optional
 from .timestamps import effective_as_of, parse_iso_timestamp
 
 ALLOCATION_CATEGORIES = (
@@ -165,7 +168,7 @@ def _portfolio_risk_references(data: Mapping[str, Any]) -> set[str]:
     references: set[str] = set()
     if snapshot:
         references.add("portfolio:account")
-    for field in ("cash", "total_cash_value", "balances"):
+    for field in ("cash", "total_cash_value", "balances", "cash_pct"):
         if field in snapshot:
             references.add("portfolio:cash")
     for field, reference in (
@@ -180,8 +183,15 @@ def _portfolio_risk_references(data: Mapping[str, Any]) -> set[str]:
     for position in positions:
         if not isinstance(position, Mapping):
             continue
-        for field in POSITION_IDENTIFIER_FIELDS:
-            value = _text(position.get(field))
+        identifiers = [
+            _text(position.get(field)) for field in POSITION_IDENTIFIER_FIELDS
+        ]
+        # A plain equity's IBKR contract_description is its ticker verbatim;
+        # read it in place so captured snapshot bytes stay untouched and
+        # evidence projections keep matching (manual1 binding mismatch).
+        if _text(position.get("asset_class")).upper() == "STK":
+            identifiers.append(_text(position.get("contract_description")))
+        for value in identifiers:
             if value:
                 references.add(f"position:{value}".casefold())
     return {reference.casefold() for reference in references}
@@ -379,6 +389,7 @@ def _validate_candidates(
     *,
     records: Sequence[Mapping[str, Any]],
     enforce_reference_chronology: bool,
+    allocation_accounting: bool = True,
 ) -> list[str]:
     errors = []
     selected_references: set[str] = set()
@@ -389,6 +400,12 @@ def _validate_candidates(
     follow_up_references = _follow_up_references(data, records)
     follow_up_times = _follow_up_reference_times(records)
     current_as_of = parse_iso_timestamp(effective_as_of(data))
+    # Protocol v2 slice 4: a cycle that omitted its optional scout report
+    # has no scout candidate to cite, so new work needs no scout link.
+    scout_omitted = market_scout_report_omitted(data)
+    require_question_coverage = (
+        enforce_reference_chronology and not candidate_agenda_delta_applies(data)
+    )
     for index, candidate in enumerate(_agenda_candidates(data)):
         opportunity_id = _text(candidate.get("opportunity_id"))
         target_question_id = _text(
@@ -449,7 +466,11 @@ def _validate_candidates(
                 f"{index}:follow_up_ref_not_prior"
             )
         factors = candidate.get("allocation_factors")
-        if not isinstance(factors, Mapping):
+        if factors is None and not allocation_accounting:
+            # Protocol v2 slice 2: without an allocation_plan the factors
+            # are allocation ceremony too, checked only when written.
+            pass
+        elif not isinstance(factors, Mapping):
             errors.append(
                 "research_allocation_candidate_invalid:"
                 f"{index}:allocation_factors"
@@ -468,12 +489,15 @@ def _validate_candidates(
                         f"{index}:allocation_factors:{field}"
                     )
 
-        if candidate.get("selected") is not True:
+        if candidate.get("selected") is not True or not allocation_accounting:
+            # Protocol v2 slice 2: without an allocation_plan there is no
+            # selected-work accounting to keep consistent.
             continue
         category = primary_allocation_category(candidate)
         reference = primary_allocation_reference(candidate)
         if (
             category == "new_opportunity"
+            and not scout_omitted
             and not _text(candidate.get("scout_candidate_id"))
         ):
             errors.append(
@@ -492,12 +516,12 @@ def _validate_candidates(
             )
         selected_references.add(reference)
     if (
-        enforce_reference_chronology
+        require_question_coverage
         and open_questions
         and not considered_open_questions
     ):
         errors.append("research_direction_open_question_unaddressed")
-    if enforce_reference_chronology:
+    if require_question_coverage:
         for opportunity_id, question_id in sorted(
             committed_questions - considered_open_questions
         ):
@@ -528,7 +552,10 @@ def _validate_variance(
             return ["research_allocation_variance_invalid:unexpected"]
         return []
     if not isinstance(value, Mapping):
-        return ["research_allocation_variance_invalid:required"]
+        buckets = "|".join(exceeded)
+        return [
+            f"research_allocation_variance_invalid:required:{buckets}"
+        ]
     errors = []
     if set(value) != {"exceeded", "rationale"}:
         errors.append("research_allocation_variance_invalid:fields")
@@ -572,14 +599,20 @@ def validate_research_allocation(
     if not required and not fields_present:
         return []
     errors = []
-    if required and "allocation_plan" not in agenda:
-        errors.append("research_allocation_required")
     plan = agenda.get("allocation_plan")
-    errors.extend(_validate_plan(plan, data=data))
+    # Protocol v2 slice 2: after the cutover the allocation_plan is
+    # optional even when an agenda is sent; a present plan is checked as
+    # before. Pre-cutover cycles keep today's rules exactly.
+    plan_optional = plan is None and research_agenda_optional(data)
+    if required and "allocation_plan" not in agenda and not plan_optional:
+        errors.append("research_allocation_required")
+    if not plan_optional:
+        errors.extend(_validate_plan(plan, data=data))
     errors.extend(_validate_candidates(
         data,
         records=records,
         enforce_reference_chronology=required,
+        allocation_accounting=not plan_optional,
     ))
     if isinstance(plan, Mapping):
         errors.extend(_validate_variance(

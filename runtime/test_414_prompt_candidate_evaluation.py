@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from .audit_store import AuditJournal
 from .host_feedback import CANONICAL_EXAMPLE
 from .host_publication import content_sha256, marker_path
@@ -24,6 +26,9 @@ from .self_improvement import (
     persist_mutation_proposal,
 )
 from .test_sandbox import COMPILES, PROMPT_PATH, prompt_patch
+
+
+pytestmark = pytest.mark.usefixtures("cached_head_export")
 
 
 def proposal(patch, *, targets=(STANDING_PROMPT_TARGET,), mutation_type="prompt"):

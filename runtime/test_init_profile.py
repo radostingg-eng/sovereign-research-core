@@ -79,7 +79,7 @@ class AFreshProfileIsUsableTests(unittest.TestCase):
         self.assertIn("does not block setup or research", text)
         self.assertIn("without turning setup", text)
         # A starting portfolio would be someone else's posture.
-        for leak in ("MSFT", "WHR", "$"):
+        for leak in ("QZXX", "QZJ", "$"):
             self.assertNotIn(leak, text)
 
     def test_feedback_is_versioned_and_only_caches_are_ignored(self):
@@ -91,6 +91,29 @@ class AFreshProfileIsUsableTests(unittest.TestCase):
         self.assertNotIn("*.lock", ignored)
         self.assertNotIn("\nruns/\n", "\n" + ignored)
         self.assertNotIn("FEEDBACK.json", ignored)
+
+    def test_the_unredacted_read_model_is_never_committed(self):
+        import subprocess
+
+        init_profile(self.root)
+        model = self.root / "host_input" / ".read_model" / "FEEDBACK.json"
+        model.parent.mkdir(parents=True, exist_ok=True)
+        model.write_text("{}", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+
+        def ignored(path):
+            return subprocess.run(
+                ["git", "-C", str(self.root), "check-ignore", "-q", path],
+            ).returncode == 0
+
+        self.assertTrue(ignored("host_input/.read_model/FEEDBACK.json"))
+        self.assertFalse(ignored("host_input/FEEDBACK.json"))
+
+        # A profile created before the rule gets it on repair.
+        (self.root / ".gitignore").write_text("var/\n.core/\n", encoding="utf-8")
+        self.assertFalse(ignored("host_input/.read_model/FEEDBACK.json"))
+        repair_profile(self.root, core_commit="b" * 40, upgrade_core=False)
+        self.assertTrue(ignored("host_input/.read_model/FEEDBACK.json"))
 
     def test_admission_policy_and_initial_feedback_are_installed(self):
         init_profile(self.root, core_commit="a" * 40)

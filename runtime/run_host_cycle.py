@@ -25,13 +25,16 @@ import math
 import os
 import re
 import sys
+import traceback
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .audit_store import AuditJournal
-from .accepted_inputs import input_fingerprint
+from .accepted_inputs import canonical_input_sha256, input_fingerprint
+from .account_data_cutover import private_account_data_errors
+from .buy_to_open_cutover import buy_to_open_errors
 from .cycle_finalization import (
     finalization_record_id,
     persist_cycle_finalization,
@@ -43,7 +46,19 @@ from .decision_repetition import (
     experiment_contract_errors,
     validate_decision_repetition_review,
 )
+from .instruction_delete_evidence_cutover import (
+    explicit_deletion_evidence, instruction_delete_evidence_applies,
+)
+from .decision_change_conditions import (
+    validate_decision_change_conditions,
+)
 from .effectiveness import build_ex_ante_snapshot, verify_snapshot_integrity
+from .evaluation_records import (
+    evaluation_record_ids,
+    evaluation_summary,
+    persist_evaluation_outcomes,
+    persist_evaluation_record,
+)
 from .evidence_coverage import validate_evidence_coverage
 from .forecasts import (
     backfill_forecast_registrations,
@@ -57,11 +72,18 @@ from .forecasts import (
 )
 from .forecast_outcomes import (
     backfill_forecast_outcomes,
+    forecast_invalidation_warnings,
     forecast_outcome_summary,
     persist_forecast_outcomes,
+    recover_stable_ref_outcomes,
     validate_forecast_outcomes,
 )
-from .host_feedback import FEEDBACK_FILENAME, write_feedback
+from .host_feedback import (
+    FEEDBACK_FILENAME,
+    admission_feedback,
+    refusal_correction_join,
+    write_feedback,
+)
 from .integrity import load_journal_records
 from .instruction_reconciliation import (
     backfill_instruction_reconciliations,
@@ -69,13 +91,33 @@ from .instruction_reconciliation import (
     persist_instruction_reconciliations,
     validate_instruction_reconciliations,
 )
+from .instruction_binding_cutover import lifecycle_binding_errors
+from .instruction_fill_allocation_cutover import (
+    allocation_metadata, fill_allocation_applies, fill_allocation_decisions,
+    fill_allocation_errors,
+)
+from .instruction_evidence_cutover import (
+    instruction_evidence_cutover_applies,
+    no_change_lifecycle_row,
+    recreate_create_indexes,
+    zero_limit_allowed,
+)
 from .instruction_expiry import (
     instruction_expiry_record_ids,
     instruction_expiry_summary,
     persist_instruction_expiry_decisions,
     validate_instruction_expiry_decisions,
 )
+from .output_review import feedback_section as output_review_feedback
+from .put_cash_coverage_cutover import put_cash_coverage_errors
+from .roll_verdict_gate import roll_verdict_errors
+from .thesis_required_sale import sale_without_thesis_errors
+from .call_coverage import (
+    call_coverage_cutover_applies, call_coverage_summary,
+    call_coverage_warnings, private_state_dir,
+)
 from .input_artifacts import (
+    input_document_from_value,
     load_input_data,
     load_input_document,
     normalize_input_for_identity,
@@ -83,26 +125,42 @@ from .input_artifacts import (
 from .learning_dispositions import (
     LEARNING_DISPOSITION_SCHEMA_VERSIONS,
     LEARNING_STAGES,
+    learning_disposition_shape_errors,
     learning_disposition_summary,
     persist_learning_dispositions,
     validate_learning_dispositions,
 )
+from .learning_dispositions_cutover import (
+    implied_learning_stages,
+    learning_dispositions_template_sparse,
+)
 from .schema_versions import (
     CANONICAL_STAGED_INPUT_VERSIONS,
+    CAPTURE_HOST_INPUT_VERSIONS,
     CURRENT_FULL_CYCLE_SCHEMA_VERSION,
     SUPPORTED_FULL_CYCLE_VERSIONS,
+    SUPPORTED_HOST_INPUT_VERSIONS,
 )
+from .host_work import is_host_work, research_delivery, validate_host_work
 from .candidate_registry import (
     candidate_registry_summary,
     validate_rediscovery_candidates,
 )
+from .admission_policy import (
+    admit_with_quarantine,
+    normalize_opportunity_research_state_shape,
+    quarantine_quality_errors,
+)
 from .market_scout import market_scout_summary, validate_market_scout
+from .market_scout_cutover import market_scout_template_retired
 from .orchestrator import AgentJob
+from .book_events import settled_events as settled_events_of
 from .opportunity_ledger import (
     backfill_opportunity_events,
     opportunity_ledger_summary,
     persist_opportunity_updates,
     validate_opportunity_updates,
+    with_broker_settled,
 )
 from .research_value import (
     backfill_adversarial_disputes,
@@ -121,7 +179,29 @@ from .worker_health_incidents import (
     apply_stale_detection_latest_only,
 )
 from .refusal_audit import retry_lineage_errors, sync_rejection_ledger
+from .semantic_candidate import (
+    canonical_only_keys,
+    host_preflight,
+    is_semantic_candidate,
+)
 from .research_allocation import validate_research_allocation
+from .reopen_link_cutover import reopen_links_published
+from .research_agenda_cutover import (
+    RESEARCH_BINDING_ANCHOR_STAGES,
+    research_agenda_optional,
+    research_agenda_template_retired,
+)
+from .compact_stage_status import (
+    NOT_PROVIDED,
+    compact_stage_output_accepted,
+    compact_stage_output_errors,
+    compact_stage_template_enabled,
+)
+from .semantic_best_effort import (
+    build_semantic_candidate_best_effort,
+    staging_admission_carry,
+    with_staging_admission,
+)
 from .self_improvement import (
     MUTATION_PROPOSAL_FIELDS,
     mutation_proposal_from_mapping,
@@ -151,20 +231,31 @@ from .tool_probation import (
     validate_tool_probations,
 )
 from .worker_research_dispositions import (
+    compute_worker_lead_test_status,
+    persist_worker_leads_used,
     persist_worker_research_dispositions,
+    validate_worker_leads_used,
     validate_worker_research_dispositions,
+    worker_ceremony_template_retired,
+    worker_leads_used_record_ids,
     worker_research_adoption_summary,
     worker_research_disposition_record_ids,
 )
 from .worker_projection import persist_worker_projection
-from .production_host import ProductionHostExecutor
+from .production_host import ProductionHostExecutor, _STAGE_STATUSES
 from .profile_paths import code_root, profile_root
 from .timestamps import effective_as_of, parse_iso_timestamp
 
 # The journal follows the operator, not the working directory. Resolving
 # it from cwd let a CLI run from the wrong directory write a second
 # journal beside whatever happened to be there.
-JOURNAL_DIR = profile_root() / "audit"
+# None resolves per call to the attached profile's audit/, so a profile set
+# after import (an executor, a test) is the one written. Tests may patch it.
+JOURNAL_DIR: Path | None = None
+
+
+def _journal_dir() -> Path:
+    return JOURNAL_DIR if JOURNAL_DIR is not None else profile_root() / "audit"
 PROCESSED_MARKER = "cycle_id"
 FULL_HOST_INPUT_SCHEMA_VERSION = CURRENT_FULL_CYCLE_SCHEMA_VERSION
 MAX_STAGED_FUTURE_SKEW = timedelta(minutes=15)
@@ -217,6 +308,7 @@ def is_full_cycle(data: Mapping[str, Any]) -> bool:
 def required_finalization_record_types(
     data: Mapping[str, Any],
     receipt: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Closed set of post-receipt records required for this input."""
     cycle_id = str(receipt["cycle_id"])
@@ -232,9 +324,9 @@ def required_finalization_record_types(
     as_of = effective_snapshot(data).get("as_of")
     if (
         receipt.get("evidence_completeness") != "partial"
-        and is_full_cycle(data)
+        and (is_full_cycle(data) or is_host_work(data))
         and (
-            data.get("host_input_schema_version") == 4
+            data.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS
             or provenance_required(as_of)
         )
     ):
@@ -254,7 +346,9 @@ def required_finalization_record_types(
         required.update(worker_research_disposition_record_ids(
             data,
             cycle_id=cycle_id,
+            records=records,
         ))
+    required.update(worker_leads_used_record_ids(data, cycle_id=cycle_id))
     required.update(instruction_expiry_record_ids(
         data,
         cycle_id=cycle_id,
@@ -263,7 +357,26 @@ def required_finalization_record_types(
         data,
         cycle_id=cycle_id,
     ))
+    required.update(evaluation_record_ids(data, receipt))
     return required
+
+
+def verify_learning_disposition_shape(
+    data: Mapping[str, Any],
+    journal: AuditJournal,
+    receipt: Mapping[str, Any],
+) -> None:
+    """Protocol v2 slice 5: before the manifest hashes them, the persisted
+    learning records must match the input's sparse-v1 marker exactly."""
+    if not implied_learning_stages(data):
+        return
+    errors = learning_disposition_shape_errors(
+        data, journal.read(), cycle_id=str(receipt.get("cycle_id", "")),
+    )
+    if errors:
+        raise ValueError(
+            "cycle_finalization_learning_shape_invalid:" + ",".join(errors)
+        )
 
 
 def _advisory_evidence_error(error: str) -> bool:
@@ -311,10 +424,16 @@ def partial_cycle_guard_errors(
                 "partial_cycle_instruction_mutation_forbidden:"
                 f"{index}"
             )
+    no_change_droppable = instruction_evidence_cutover_applies(data)
     for index, row in enumerate(
         data.get("instruction_lifecycle_updates") or ()
     ):
         if not isinstance(row, Mapping):
+            continue
+        # instruction_evidence_cutover (L12): a no-change row records
+        # nothing; admission drops it, so it cannot make a partial cycle
+        # mutate lifecycle state.
+        if no_change_droppable and no_change_lifecycle_row(row, data):
             continue
         if str(row.get("to_state", "")).strip().lower() in {
             "approved",
@@ -516,10 +635,17 @@ def validate_goal_observations(
     """Refuse invalid goal creation, progress, or closure before execution."""
     from .governance import (
         created_goal_states,
+        goal_invalidation_declined,
         latest_goal_states,
         validate_goal_close,
         validate_goal_creation,
         validate_goal_progress,
+    )
+
+    from .self_set_goals import (
+        mac_graded_update_problems,
+        self_set_goals_apply,
+        validate_self_set_creates,
     )
 
     requests = data.get("goal_observations")
@@ -531,7 +657,11 @@ def validate_goal_observations(
         if isinstance(row, Mapping) and row.get("mode") == "create"
     ]
     errors = []
-    if len(create_rows) > 1:
+    cycle_as_of = str(effective_snapshot(data).get("as_of", ""))
+    # runtime/self_set_goals.py: after its cutover up to three allowlisted,
+    # Mac-graded goals may be open and one cycle may create several.
+    self_set = self_set_goals_apply(cycle_as_of)
+    if len(create_rows) > 1 and not self_set:
         errors.append("goal_creation_invalid:multiple_creates")
     latest_goals = latest_goal_states(records)
     created_goals = created_goal_states(records)
@@ -541,8 +671,14 @@ def validate_goal_observations(
         if payload.get("status") == "open"
     }
     allowed_causes = current_goal_cause_ids(data)
-    cycle_as_of = str(effective_snapshot(data).get("as_of", ""))
-    for index, row in create_rows:
+    if self_set:
+        errors.extend(validate_self_set_creates(
+            create_rows,
+            cycle_as_of=cycle_as_of,
+            allowed_causes=sorted(allowed_causes),
+            latest_goals=latest_goals,
+        ))
+    for index, row in ([] if self_set else create_rows):
         problems = validate_goal_creation(
             row,
             cycle_as_of=cycle_as_of,
@@ -593,6 +729,8 @@ def validate_goal_observations(
             allowed_causes=sorted(allowed_causes),
             open_goal=open_goals.get(goal_id),
         )
+        if self_set:
+            problems += mac_graded_update_problems(created_goals.get(goal_id))
         errors.extend(
             f"goal_progress_invalid:{index}:{problem}"
             for problem in sorted(set(problems))
@@ -623,10 +761,22 @@ def validate_goal_observations(
             open_goal=open_goals.get(goal_id),
             created_goal=created_goals.get(goal_id),
         )
+        if self_set:
+            problems += mac_graded_update_problems(created_goals.get(goal_id))
         errors.extend(
             f"goal_close_invalid:{index}:{problem}"
             for problem in sorted(set(problems))
         )
+        creation = created_goals.get(goal_id) or {}
+        created_goal = creation.get("goal")
+        # N10: a valid close that invalidates at or after the deadline is
+        # persisted as missed, not dropped; this only warns the host.
+        if not problems and isinstance(created_goal, Mapping) and (
+            goal_invalidation_declined(
+                created_goal, row, cycle_as_of=cycle_as_of)
+        ):
+            errors.append(
+                f"goal_invalidation_after_deadline:{index}:{goal_id}")
     full_cycle = is_full_cycle(data)
     legacy_untyped = (
         input_fingerprint(data) in LEGACY_UNTYPED_GOAL_INPUT_FINGERPRINTS
@@ -947,8 +1097,11 @@ def validate_input(
         errors.append("order_submission_declaration_required")
     elif declared is not False:
         errors.append("live_order_submission_forbidden")
+    # No account data (after its cutover): a private account field outside
+    # host-task.md PRIVATE BOOK exceptions refuses (account_data_cutover).
+    errors.extend(private_account_data_errors(data))
     research = data.get("research")
-    if not isinstance(research, list) or not research:
+    if not isinstance(research, list) or (not research and not is_host_work(data)):
         errors.append("missing_research")
     else:
         # A research pass with no tool_calls is a conclusion without the
@@ -987,8 +1140,8 @@ def validate_input(
                 # call that returned nothing is not evidence.
                 if "result" not in call:
                     errors.append(f"tool_call_without_result:{label}:{call_index}")
-                if is_full_cycle(data) and (
-                    schema_version(data) == 4
+                if (is_full_cycle(data) or is_host_work(data)) and (
+                    schema_version(data) in CAPTURE_HOST_INPUT_VERSIONS
                     or provenance_required(as_of)
                 ):
                     for problem in validate_tool_call_provenance(
@@ -1091,17 +1244,6 @@ def validate_input(
                 ):
                     errors.append(
                         f"instruction_execution_requires_account_trades:{index}")
-                if (
-                    to_state == "deleted"
-                    and not any(
-                        "delete order instruction" in tool
-                        or "operator confirmation" in tool
-                        for tool in evidence_tools
-                    )
-                ):
-                    errors.append(
-                        f"instruction_deletion_requires_explicit_evidence:"
-                        f"{index}")
                 if to_state == "deleted":
                     metadata = row.get("metadata")
                     instruction_id = ""
@@ -1113,6 +1255,22 @@ def validate_input(
                         evidence_ids = row.get("evidence_ids")
                         if isinstance(evidence_ids, list) and evidence_ids:
                             instruction_id = str(evidence_ids[0]).strip()
+                    explicit = any(
+                        "delete order instruction" in tool
+                        or "operator confirmation" in tool
+                        for tool in evidence_tools
+                    )
+                    # Gated revision instruction_delete_evidence: the
+                    # connector's own tool names, or this cycle's delete
+                    # and read-back of the instruction, are explicit too.
+                    if not explicit and instruction_delete_evidence_applies(
+                            data):
+                        explicit = explicit_deletion_evidence(
+                            evidence_tools, data, instruction_id)
+                    if not explicit:
+                        errors.append(
+                            f"instruction_deletion_requires_explicit_evidence:"
+                            f"{index}")
                     if (
                         instruction_id
                         and instruction_id in order_instruction_ids(instructions)
@@ -1120,6 +1278,13 @@ def validate_input(
                         errors.append(
                             "instruction_deletion_conflicts_with_fresh_"
                             f"connector_state:{index}:{instruction_id}")
+            # instruction_binding_cutover (L22): after its cutover a
+            # submitted or executed row's account evidence must be rows of
+            # this cycle's own read, of the instruction's contract.
+            errors.extend(lifecycle_binding_errors(
+                data, instructions=instructions, records=records))
+            errors.extend(fill_allocation_errors(
+                data, instructions=instructions, records=records or ()))
     errors.extend(validate_instruction_reconciliations(
         data.get("instruction_reconciliations"),
         data=data,
@@ -1244,6 +1409,9 @@ def validate_input(
                     or quantity <= 0
                 ):
                     errors.append("recommended_instruction_quantity_invalid")
+                # A post-cutover ROLL may be staged at zero net
+                # (instruction_evidence_cutover, L7); 0 stays invalid
+                # for every other limit instruction.
                 if (
                     "limit" in str(
                         instruction.get("order_type", "")).lower()
@@ -1251,7 +1419,11 @@ def validate_input(
                         isinstance(instruction.get("limit_price"), bool)
                         or not isinstance(
                             instruction.get("limit_price"), (int, float))
-                        or instruction["limit_price"] <= 0
+                        or instruction["limit_price"] < 0
+                        or (
+                            instruction["limit_price"] == 0
+                            and not zero_limit_allowed(instruction, data)
+                        )
                     )
                 ):
                     errors.append("recommended_instruction_limit_price_invalid")
@@ -1274,9 +1446,36 @@ def validate_input(
                     "recommended_instruction_missing_from_post_state:"
                     f"{instruction_id}")
         elif "create" in operations:
-            errors.append(
-                f"instruction_created_without_recommendation:{status}")
+            # Part B B8 expiry recreate: after the cutover a create bound
+            # to a valid recreate decision is not a new recommendation.
+            recreates = recreate_create_indexes(data, records or ())
+            if any(
+                str(row.get("operation", "")).lower() == "create"
+                and index not in recreates
+                for index, row in enumerate(
+                    activity if isinstance(activity, list) else ())
+                if isinstance(row, Mapping)
+            ):
+                errors.append(
+                    f"instruction_created_without_recommendation:{status}")
+    # Put cash coverage (after its cutover): a new short put staged without
+    # a covered NEXT_RUN and the covered phrase is warned and flagged.
+    errors.extend(put_cash_coverage_errors(data, records or ()))
     raw_version = data.get("host_input_schema_version")
+    # Never buy to open (after its cutover): an option a verified create
+    # buys without a short of it in the book is warned and flagged.
+    errors.extend(buy_to_open_errors(data, records or ()))
+    # A new sale needs a current, pre-registered thesis
+    # (runtime/thesis_required_sale.py): refuses once its gated revision is
+    # active for the cycle, a warning before.
+    errors.extend(sale_without_thesis_errors(data, records or ()))
+    # A staged roll the Mac's valuation puts behind keep, close or
+    # assignment (runtime/roll_verdict_gate.py): refuses once its gated
+    # revision is active for the cycle, a warning before.
+    errors.extend(roll_verdict_errors(data, records or ()))
+    errors.extend(validate_host_work(data, records=records or ()))
+    if is_host_work(data):
+        errors.extend(validate_decision_change_conditions(data, records=records or ()))
     if require_full_schema and raw_version is None:
         errors.append("host_input_schema_version_required")
     version = schema_version(data)
@@ -1291,6 +1490,12 @@ def validate_input(
         data=data,
         records=records or (),
     ))
+    # A frozen source that cannot resolve the forecast
+    # (runtime/forecast_sources.py): a warning, refused once gated.
+    from .forecast_sources import registration_source_errors
+
+    errors.extend(registration_source_errors(
+        data.get("forecast_registrations"), data=data))
     decision = data.get("decision")
     decision = decision if isinstance(decision, Mapping) else {}
     errors.extend(validate_forecast_assessment(
@@ -1301,27 +1506,62 @@ def validate_input(
             and version == CURRENT_FULL_CYCLE_SCHEMA_VERSION
         ),
     ))
-    errors.extend(validate_forecast_outcomes(
+    outcome_errors = validate_forecast_outcomes(
         data.get("forecast_outcomes"),
         data=data,
         records=records or (),
-    ))
+    )
+    errors.extend(outcome_errors)
+    if not outcome_errors:
+        errors.extend(forecast_invalidation_warnings(
+            data.get("forecast_outcomes"),
+            data=data,
+            records=records or (),
+        ))
     errors.extend(validate_adversarial_disputes(
         data.get("adversarial_disputes"),
         data=data,
         records=records or (),
     ))
+    # What changed my mind (runtime/belief_updates.py): QUALITY only, for
+    # cycles after BELIEF_UPDATES_EFFECTIVE_AT.
+    from .belief_updates import belief_update_errors
+
+    errors.extend(belief_update_errors(data, records))
+    # Versioned theses (runtime/theses.py): an optional, best-effort
+    # thesis_update; QUALITY only, a malformed part or section is dropped.
+    from .theses import thesis_update_errors
+
+    errors.extend(thesis_update_errors(data, records))
+    from .theses import thesis_decision_errors
+
+    errors.extend(thesis_decision_errors(data))
+    from .thesis_premises import errors as premise_errors
+
+    errors.extend(premise_errors(data, records))
+    # The host's verdict on a thesis draft (runtime/thesis_draft_review.py):
+    # optional, QUALITY warnings only, nothing dropped.
+    from .thesis_draft_review import review_errors
+
+    errors.extend(review_errors(data, records))
+    # The operator's held quantities in host text (gated revision
+    # held_quantity_text, runtime/held_quantity_cutover.py): QUALITY, the
+    # number is replaced in place.
+    from .held_quantity_cutover import held_quantity_errors
+
+    errors.extend(held_quantity_errors(data))
     if raw_version is not None:
         if version is None:
             errors.append("invalid_host_input_schema_version")
         else:
-            if version not in SUPPORTED_FULL_CYCLE_VERSIONS:
+            if version not in SUPPORTED_HOST_INPUT_VERSIONS:
                 errors.append(
                     f"unsupported_host_input_schema_version:{version}")
             else:
                 require_market_scout = (
                     require_full_schema
                     and version in CANONICAL_STAGED_INPUT_VERSIONS
+                    and not is_host_work(data)
                 )
                 errors.extend(validate_full_cycle_stages(
                     data,
@@ -1336,7 +1576,7 @@ def validate_input(
                 if (
                     data.get("evidence_coverage_schema_version") is not None
                     or data.get("evidence_calls") is not None
-                    or version == 4
+                    or version in CAPTURE_HOST_INPUT_VERSIONS
                 ):
                     errors.extend(validate_evidence_coverage(
                         data,
@@ -1384,6 +1624,16 @@ def validate_input(
                             ),
                         )
                     )
+                errors.extend(validate_worker_leads_used(
+                    data.get("worker_leads_used"),
+                    data=data,
+                    records=records or (),
+                ))
+                # Cited memory ids (runtime/memory_packets.py): QUALITY,
+                # only for cycles after MEMORY_CITATIONS_EFFECTIVE_AT.
+                from .memory_packets import memory_citation_errors
+
+                errors.extend(memory_citation_errors(data, records))
                 if (
                     require_full_schema
                     and version not in CANONICAL_STAGED_INPUT_VERSIONS
@@ -1394,6 +1644,11 @@ def validate_input(
                     )
                 if version == CURRENT_FULL_CYCLE_SCHEMA_VERSION:
                     errors.extend(validate_decision_repetition_review(
+                        data,
+                        records=records or (),
+                        required=require_full_schema,
+                    ))
+                    errors.extend(validate_decision_change_conditions(
                         data,
                         records=records or (),
                         required=require_full_schema,
@@ -1446,9 +1701,15 @@ def validate_full_cycle_stages(
                     errors.append(
                         f"cognitive_stage_output_not_list:{field}:{stage_id}")
             evidence_status = output.get("evidence_status")
+            # Protocol v2 slice 3: a compact-v1 output marks the evidence
+            # status it never carries as not_provided.
             if (
                 "evidence_status" in output
                 and evidence_status not in COGNITIVE_EVIDENCE_STATUSES
+                and not (
+                    evidence_status == NOT_PROVIDED
+                    and compact_stage_output_accepted(data, output)
+                )
             ):
                 errors.append(
                     f"cognitive_stage_evidence_status_invalid:{stage_id}:"
@@ -1468,18 +1729,50 @@ def validate_full_cycle_stages(
             ):
                 errors.append(
                     f"cognitive_stage_blockers_empty:{stage_id}")
+        errors.extend(compact_stage_output_errors(data, row))
         if not isinstance(row.get("tools_used"), list):
             errors.append(f"cognitive_stage_tools_not_list:{stage_id}")
         if not isinstance(row.get("depends_on"), list):
             errors.append(f"cognitive_stage_dependencies_not_list:{stage_id}")
-        if row.get("status") not in {
-            "completed", "blocked", "skipped", "failed",
-        }:
+        if row.get("status") not in _STAGE_STATUSES:
             errors.append(
                 f"cognitive_stage_status_invalid:{stage_id}:"
                 f"{row.get('status')}")
     if len(ids) != len(set(ids)):
         errors.append("duplicate_cognitive_stage_id")
+    if is_host_work(data):
+        expected = {
+            "portfolio": [],
+            "host_work": ["portfolio"],
+            "decision": ["host_work"],
+        }
+        if set(ids) != set(expected):
+            errors.append("host_work_stage_plan")
+        for stage_id, dependencies in expected.items():
+            row = by_id.get(stage_id)
+            if row is None:
+                continue
+            if row.get("depends_on") != dependencies or row.get("required") is not True:
+                errors.append(f"host_work_stage_plan:{stage_id}")
+        work = data.get("host_work")
+        work_stage = by_id.get("host_work", {})
+        work_output = work_stage.get("output")
+        if isinstance(work, Mapping) and isinstance(work_output, Mapping):
+            expected_status = "blocked" if work.get("status") == "blocked" else "completed"
+            if (
+                work_output.get("observations") != [work.get("result")]
+                or work_stage.get("status") != expected_status
+            ):
+                errors.append("host_work_stage_payload_mismatch")
+        decision = data.get("decision")
+        decision_stage = by_id.get("decision", {})
+        output = decision_stage.get("output")
+        if isinstance(decision, Mapping) and isinstance(output, Mapping):
+            if output.get("decision_status") != decision.get("status"):
+                errors.append("decision_stage_disagrees_with_decision")
+            if output.get("rationale") != decision.get("rationale"):
+                errors.append("host_work_stage_payload_mismatch:decision")
+        return errors
     required_core_stages = FULL_CYCLE_CORE_STAGES
     if not require_market_scout:
         required_core_stages -= {"market_scout"}
@@ -1518,7 +1811,15 @@ def validate_full_cycle_stages(
             candidate = output.get("research_agenda")
             if isinstance(candidate, Mapping):
                 agenda = candidate
-    if agenda is None:
+    # Protocol v2 slice 2: after the cutover the agenda is optional and a
+    # research row may bind to nothing, to the decision, or to a specialist
+    # stage the host authored. Pre-cutover cycles keep today's rules.
+    agenda_optional = research_agenda_optional(data)
+    if agenda is None and agenda_optional:
+        errors.extend(_validate_optional_research_binding(
+            data, allowed=specialist_ids | RESEARCH_BINDING_ANCHOR_STAGES,
+        ))
+    elif agenda is None:
         errors.append("research_agenda_invalid:missing")
     else:
         drivers = agenda.get("drivers")
@@ -1596,7 +1897,13 @@ def validate_full_cycle_stages(
             errors.append(
                 "research_agenda_invalid:selection_rationale")
 
-        for index, row in enumerate(data.get("research") or ()):
+        if agenda_optional:
+            errors.extend(_validate_optional_research_binding(
+                data, allowed=selected_ids | RESEARCH_BINDING_ANCHOR_STAGES,
+            ))
+        for index, row in enumerate(
+            () if agenda_optional else data.get("research") or ()
+        ):
             if not isinstance(row, Mapping):
                 continue
             stage_id = str(row.get("specialist_stage_id", "")).strip()
@@ -1657,6 +1964,23 @@ def validate_full_cycle_stages(
         if output.get("forecast_assessment") != decision.get(
                 "forecast_assessment"):
             errors.append("decision_stage_forecast_assessment_mismatch")
+    return errors
+
+
+def _validate_optional_research_binding(
+    data: Mapping[str, Any],
+    *,
+    allowed: set[str] | frozenset[str],
+) -> list[str]:
+    """Post-cutover research binding: none, or a stage this cycle runs."""
+    errors = []
+    for index, row in enumerate(data.get("research") or ()):
+        if not isinstance(row, Mapping):
+            continue
+        stage_id = str(row.get("specialist_stage_id") or "").strip()
+        if stage_id and stage_id not in allowed:
+            errors.append(
+                f"research_binding_invalid:{index}:not_selected:{stage_id}")
     return errors
 
 
@@ -1905,6 +2229,23 @@ def persist_order_instruction_activity(
             and bool(instruction_id)
             and instruction_id not in post_ids
         )
+        # A two-leg roll stages two DISTINCT instructions (BUY to close,
+        # SELL to open) in one cycle: two "create" rows under the same
+        # cycle_id, each with its own side/quantity/contract. Falling back
+        # to the single cycle-wide decision.instruction here would record
+        # the SAME composite terms for both legs, so reconciliation could
+        # never match either leg's actual account order by side or
+        # instrument. Each create row's own exact request IS the per-leg
+        # proposal that was sent to create_order_instruction, so it is the
+        # correct source when present; only a row without one (get/delete,
+        # or an older single-instruction input) falls back to the
+        # cycle-wide decision.instruction.
+        row_request = row.get("request")
+        instruction_detail = (
+            row_request
+            if operation == "create" and isinstance(row_request, Mapping)
+            else decision.get("instruction")
+        )
         journal.append(
             record_id=record_id,
             record_type="order_instruction_event",
@@ -1917,7 +2258,7 @@ def persist_order_instruction_activity(
                 "tool": row.get("tool"),
                 "request": row.get("request"),
                 "result": row.get("result"),
-                "instruction": decision.get("instruction"),
+                "instruction": instruction_detail,
                 "instruction_id": instruction_id or None,
                 "verified_present": verified_present,
                 "verified_absent": verified_absent,
@@ -2024,7 +2365,7 @@ def persist_instruction_lifecycle_updates(
     if not isinstance(updates, list):
         return
     receipt_id = f"cycle-receipt:{receipt['cycle_id']}"
-    for row in updates:
+    for index, row in enumerate(updates):
         if not isinstance(row, Mapping):
             continue
         event_id = str(row.get("event_id", "")).strip()
@@ -2038,6 +2379,31 @@ def persist_instruction_lifecycle_updates(
             continue
         payload = dict(row)
         payload["event_id"] = record_id
+        if fill_allocation_applies(data):
+            def allowed(records: Sequence[Mapping[str, Any]]) -> bool:
+                errors, claims = fill_allocation_decisions(
+                    data, instructions=effective_order_instructions(data),
+                    records=records)
+                if any(error.split(":")[1] == str(index) for error in errors):
+                    import warnings
+
+                    warnings.warn(
+                        "instruction_lifecycle_fill_allocation: execution "
+                        "claim dropped at persistence", RuntimeWarning)
+                    return False
+                if index in claims:
+                    terms, identifiers = claims[index]
+                    payload["metadata"] = {
+                        **dict(payload.get("metadata") or {}),
+                        **allocation_metadata(terms, identifiers),
+                    }
+                return True
+
+            journal.append_guarded(
+                record_id=record_id, record_type="lifecycle_event",
+                agent="sovereign-host", caused_by=(receipt_id,),
+                payload=payload, allowed=allowed)
+            continue
         journal.append(
             record_id=record_id,
             record_type="lifecycle_event",
@@ -2087,8 +2453,8 @@ def persist_tool_provenance(
 ) -> bool:
     """Persist one idempotent result-hash and source-reference index."""
     as_of = effective_snapshot(data).get("as_of")
-    if not is_full_cycle(data) or (
-        data.get("host_input_schema_version") != 4
+    if not (is_full_cycle(data) or is_host_work(data)) or (
+        data.get("host_input_schema_version") not in CAPTURE_HOST_INPUT_VERSIONS
         and not provenance_required(as_of)
     ):
         return False
@@ -2102,7 +2468,7 @@ def persist_tool_provenance(
         None,
     )
     specs = artifact_specs
-    if data.get("host_input_schema_version") == 4:
+    if data.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS:
         specs = specs or build_artifact_specs(
             data,
             records=journal.read(),
@@ -2143,13 +2509,13 @@ def persist_tool_provenance(
                 f"tool_provenance_payload_mismatch:{record_id}:"
                 + "|".join(errors)
             )
-        if data.get("host_input_schema_version") == 4:
+        if data.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS:
             materialize_artifacts(
                 specs,
                 profile_root=profile_root_for_journal(journal.path),
             )
         return False
-    if data.get("host_input_schema_version") == 4:
+    if data.get("host_input_schema_version") in CAPTURE_HOST_INPUT_VERSIONS:
         materialize_artifacts(
             specs,
             profile_root=profile_root_for_journal(journal.path),
@@ -2175,7 +2541,7 @@ def persist_market_sessions(
     receipt: Mapping[str, Any],
 ) -> None:
     """Persist source-backed EU/US session state for the completed cycle."""
-    if not is_full_cycle(data):
+    if not (is_full_cycle(data) or is_host_work(data)):
         return
     sessions = data.get("market_sessions")
     if not isinstance(sessions, Mapping):
@@ -2202,9 +2568,11 @@ def persist_goal_observations(
     from .governance import (
         GOAL_TERMINAL_STATUSES,
         created_goal_states,
-        goal_terminal_status,
+        goal_close_terminal_status,
+        goal_invalidation_declined,
         latest_goal_states,
     )
+    from .miss_scoring_cutover import GOAL_INVALIDATION_AFTER_DEADLINE
 
     requests = data.get("goal_observations")
     if not isinstance(requests, list):
@@ -2237,6 +2605,11 @@ def persist_goal_observations(
                 "goal": goal,
             },
         )
+    from .self_set_goals import persist_supersessions
+    persist_supersessions(
+        data, journal, receipt,
+        cycle_as_of=effective_snapshot(data).get("as_of"),
+    )
     for request in requests:
         if (
             not isinstance(request, Mapping)
@@ -2315,12 +2688,11 @@ def persist_goal_observations(
                 f"goal_close_creation_snapshot_missing:{goal_id}")
         goal = dict(goal_value)
         basis = str(request.get("closure_basis", ""))
-        terminal_status = (
-            "invalidated"
-            if basis == "invalidated"
-            else goal_terminal_status(
-                goal, request.get("observed_value"))
-        )
+        cycle_as_of = effective_snapshot(data).get("as_of")
+        terminal_status = goal_close_terminal_status(
+            goal, request, cycle_as_of=cycle_as_of)
+        invalidation_declined = goal_invalidation_declined(
+            goal, request, cycle_as_of=cycle_as_of)
         if terminal_status not in GOAL_TERMINAL_STATUSES:
             raise RuntimeError(
                 f"goal_close_terminal_status_invalid:{goal_id}")
@@ -2366,6 +2738,10 @@ def persist_goal_observations(
                 "partial_grading_available": partial_available,
                 "invalidation_reason": request.get(
                     "invalidation_reason"),
+                **({
+                    "invalidation_declined":
+                        GOAL_INVALIDATION_AFTER_DEADLINE,
+                } if invalidation_declined else {}),
                 "evidence": list(request.get("evidence") or ()),
                 "cognitive_causes": list(
                     request.get("caused_by") or ()),
@@ -2376,57 +2752,306 @@ def persist_goal_observations(
 
 
 def _validate_executor_origin(origin: str | None) -> None:
-    if origin == "github_fallback" and os.environ.get("GITHUB_ACTIONS") != "true":
+    on_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    # Set by Azure Container Apps on every job execution.
+    on_azure_job = bool(
+        os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", "").strip()
+    )
+    if origin == "github_fallback" and not on_actions:
         raise ValueError("fallback_origin_requires_github_actions")
-    if origin == "local_primary" and os.environ.get("GITHUB_ACTIONS") == "true":
+    if origin == "github_event" and (not on_actions or on_azure_job):
+        raise ValueError("github_event_origin_requires_github_actions")
+    if origin == "azure_fallback" and (on_actions or not on_azure_job):
+        raise ValueError("azure_fallback_origin_requires_container_apps_job")
+    if origin == "local_primary" and on_actions:
         raise ValueError("local_primary_origin_on_github_actions")
+    if origin == "local_primary" and on_azure_job:
+        raise ValueError("local_primary_origin_in_container_apps_job")
+
+
+def _load_execution_document(
+    path: Path,
+    *,
+    input_dir: Path,
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Load canonical input or normalize a misplaced semantic source in memory."""
+    document = load_input_document(path)
+    data = document.hydrated
+    if (
+        is_semantic_candidate(data, filename=path.name)
+        and not path.name.endswith(".semantic.json")
+        and not canonical_only_keys(data)
+    ):
+        from .schedule_ledger import load_schedule_contract
+
+        try:
+            schedule_contract = load_schedule_contract(
+                input_dir.resolve().parent
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            schedule_contract = None
+        built = build_semantic_candidate_best_effort(
+            data,
+            filename=path.stem + ".semantic.json",
+            records=records,
+            schedule_contract=schedule_contract,
+        )
+        document = input_document_from_value(
+            with_staging_admission(
+                built.canonical,
+                built.admission_warnings,
+                built.admission_quarantine,
+            ),
+            profile_root=input_dir.resolve().parent,
+        )
+        return document.hydrated, document.normalized, True
+    return document.hydrated, document.normalized, False
+
+def _admit_host_input(
+    path: Path,
+    journal: AuditJournal,
+    data: Mapping[str, Any],
+    persisted_data: Mapping[str, Any],
+    *,
+    records: Sequence[Mapping[str, Any]] | None = None,
+    validation_now: datetime | None = None,
+):
+    """Run the same admit_with_quarantine admission run_one performs before
+    persisting anything, against the CURRENT admission_policy rules and the
+    journal's CURRENT refusal history.
+
+    Factored out so the incomplete-finalization recovery path in main() can
+    reproduce the exact admitted data a prior run_one pass already persisted
+    under rules that have since advanced (#416), after the raw-data and
+    recorded-quarantine-replay reconstructions both fail to match.
+    ``records`` and ``validation_now`` replace the current journal and
+    clock only for that recovery (see _readmit_as_finalized).
+    """
+    records_at_admission = (
+        journal.read() if records is None else list(records)
+    )
+    refusal_records = [
+        record for record in records_at_admission
+        if record.get("record_type") == "host_input_refusal"
+    ]
+    candidate_id = (
+        f"{path.name}@sha256:"
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    )
+
+    def _validate_for_admission(
+        candidate_data: Mapping[str, Any],
+    ) -> list[str]:
+        validation_errors = validate_input(
+            candidate_data,
+            path.name,
+            records=records_at_admission,
+            input_dir=path.parent,
+            enforce_runtime_time_bounds=True,
+            validation_now=(
+                validation_now
+                if validation_now is not None
+                else datetime.now(timezone.utc)
+            ),
+        )
+        validation_errors.extend(retry_lineage_errors(
+            candidate_data,
+            refusals=refusal_records,
+            candidate_id=candidate_id,
+        ))
+        return validation_errors
+
+    # Quality/governance refusal codes are warned and their offending
+    # optional row quarantined rather than refusing the whole cycle; only an
+    # INTEGRITY error still refuses. See runtime/admission_policy.py.
+    return admit_with_quarantine(
+        data, persisted_data, validate=_validate_for_admission,
+    )
+
+
+def _finalizing_admission_cuts(
+    records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
+) -> list[int]:
+    """Journal prefixes the pass that finalized ``cycle_id`` admitted against.
+
+    run_one admits before it appends anything, so the view it validated
+    ends just before that pass's first record for this cycle. When one pass
+    wrote the whole cycle that is the cycle's first stage or receipt; when
+    a later recovery pass finished it (``recovered incomplete
+    finalization``) it is the run of this cycle's own records directly
+    before the finalization. The finalization's input hash decides which
+    view, if any, was the real one.
+    """
+    receipt_id = f"cycle-receipt:{cycle_id}"
+    finalization_id = finalization_record_id(cycle_id)
+    position = next(
+        (
+            index for index, record in enumerate(records)
+            if record.get("record_id") == finalization_id
+        ),
+        None,
+    )
+    if position is None:
+        return []
+
+    def own(record: Mapping[str, Any]) -> bool:
+        record_id = str(record.get("record_id", ""))
+        if record_id == receipt_id or record_id.startswith(
+            f"cycle-stage:{cycle_id}:"
+        ):
+            return True
+        return (
+            record.get("record_type") != "cycle_receipt"
+            and receipt_id in (record.get("caused_by") or ())
+        )
+
+    block = position
+    while block > 0 and own(records[block - 1]):
+        block -= 1
+    first = next(
+        (index for index in range(position) if own(records[index])),
+        position,
+    )
+    cuts: list[int] = []
+    for cut in (block, position, first):
+        if cut not in cuts:
+            cuts.append(cut)
+    return cuts
+
+
+def _readmit_as_finalized(
+    path: Path,
+    journal: AuditJournal,
+    data: Mapping[str, Any],
+    persisted_data: Mapping[str, Any],
+    *,
+    cycle_id: str,
+) -> dict[str, Any] | None:
+    """Re-admit ``data`` against the journal and clock its finalizing pass saw.
+
+    Current admission reads the whole journal, so a record appended after
+    the finalization (an opportunity event resolving a question a selected
+    candidate targeted, a goal closing) changes what it quarantines and
+    therefore the input hash, although the finalized input never changed
+    (#416). Only data whose canonical hash equals the finalization's
+    recorded input hash is returned, so nothing is written for a view that
+    is not the one that was committed.
+    """
+    records = journal.read()
+    finalization = next(
+        (
+            record for record in records
+            if record.get("record_id") == finalization_record_id(cycle_id)
+        ),
+        None,
+    )
+    payload = (
+        finalization.get("payload")
+        if isinstance(finalization, Mapping)
+        else None
+    )
+    recorded = payload.get("input") if isinstance(payload, Mapping) else None
+    if not isinstance(recorded, Mapping) or recorded.get("name") != path.name:
+        return None
+    expected = str(recorded.get("canonical_sha256", ""))
+    if not expected:
+        return None
+    for cut in _finalizing_admission_cuts(records, cycle_id):
+        admitted_at = _timezone_value(records[cut].get("created_at"))
+        if admitted_at is None:
+            continue
+        try:
+            admitted = _admit_host_input(
+                path,
+                journal,
+                data,
+                persisted_data,
+                records=records[:cut],
+                validation_now=admitted_at,
+            )
+        except Exception:
+            continue
+        if (
+            not admitted.refused
+            and canonical_input_sha256(admitted.data) == expected
+        ):
+            return admitted.data
+    return None
 
 
 def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
             allow_candidate_execution: bool = False,
             executor_origin: str | None = None) -> dict[str, Any]:
     _validate_executor_origin(executor_origin)
-    document = load_input_document(path)
-    data = document.hydrated
-    persisted_data = document.normalized
-    cycle_as_of = effective_as_of(data)
-    errors = validate_input(
-        data,
-        path.name,
-        records=journal.read(),
+    data, persisted_data, semantic_normalized = _load_execution_document(
+        path,
         input_dir=path.parent,
-        enforce_runtime_time_bounds=True,
-        validation_now=datetime.now(timezone.utc),
+        records=journal.read(),
     )
-    errors.extend(retry_lineage_errors(
-        data,
-        refusals=[
-            record for record in journal.read()
-            if record.get("record_type") == "host_input_refusal"
-        ],
-        candidate_id=(
-            f"{path.name}@sha256:"
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}"
-        ),
-    ))
-    blocking_errors, evidence_advisories = partition_validation_errors(
-        data,
-        errors,
-    )
-    if blocking_errors:
+    if semantic_normalized:
+        print(
+            path.name + ": normalized misplaced semantic source "
+            "in memory before execution"
+        )
+    # The receipt's snapshot_id names the FILE as loaded, before admission
+    # quarantine edits it. Every reader (the already-persisted check, the
+    # opportunity/forecast backfills, --status) fingerprints the loaded file,
+    # so fingerprinting the quarantined copy made such a cycle look rewritten
+    # on the next pass and stranded it without finalization.
+    input_identity = input_fingerprint(data)
+    loaded_data = data
+    admission = _admit_host_input(path, journal, data, persisted_data)
+    if admission.refused:
         raise ValueError(
             f"invalid_host_input:{path.name}:"
-            + ",".join(blocking_errors)
+            + ",".join(admission.integrity_errors)
         )
+    data = admission.data
+    persisted_data = admission.persisted_data
+    evidence_advisories = admission.evidence_advisories
+    # What staging (or the in-memory best-effort build above) already
+    # dropped is invisible to this re-admission of the cleaned canonical;
+    # it travels in the candidate itself so the receipt still reports it.
+    carried_warnings, carried_quarantine = staging_admission_carry(data)
+    # Call coverage (after its cutover): a call sold on shares the Mac's
+    # private check does not show as free is warned and flagged; only the
+    # primary executor's canonical journal reads that check.
+    call_warnings = call_coverage_warnings(
+        data, journal.read(), state_dir=private_state_dir(
+            executor_origin,
+            canonical_journal=journal.path == _journal_dir() / "host-cycle.jsonl"),
+    ) if call_coverage_cutover_applies(data) else []
+    admission_warnings = sorted(
+        set(carried_warnings) | set(admission.quality_warnings)
+        | set(call_warnings)
+    )
+    admission_quarantine = [
+        *carried_quarantine,
+        *(
+            dict(row) for row in admission.quarantine_actions
+            if dict(row) not in carried_quarantine
+        ),
+    ]
+    admission_retained = admission.retained
+    cycle_as_of = effective_as_of(data)
 
     full_cycle = is_full_cycle(data)
-    if full_cycle:
+    if full_cycle or is_host_work(data):
         jobs, handlers = _full_cycle(persisted_data)
-        mode = "production-host-full-cycle"
-        host_claim = (
-            f"the host committed a complete cognitive plan and outputs in "
-            f"{path.name}; the executor validated its dependency graph and "
-            f"persisted every required stage exactly once.")
+        if is_host_work(data):
+            mode = "production-host-work-session"
+            host_claim = (
+                f"the host supplied focused work in {path.name}; only its "
+                "portfolio evidence, host_work result and decision were "
+                "recorded. Other cognitive stages were not performed.")
+        else:
+            mode = "production-host-full-cycle"
+            host_claim = (
+                f"the host committed a cognitive plan and outputs in "
+                f"{path.name}; the executor persisted the admitted stages. "
+                "See research_delivery for content changed by admission.")
     else:
         jobs = [
             AgentJob("portfolio", "observe"),
@@ -2446,20 +3071,28 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
     executor = ProductionHostExecutor(journal, all_records=load_journal_records)
     executor_kwargs = {}
     if executor_origin is not None:
+        from .run_observations import host_run_metrics, runtime_identity
         from .schedule_ledger import _git_metadata
+        profile_root = path.parent.resolve().parent
         executor_kwargs = {
             "executor_origin": executor_origin,
             "input_git_metadata": _git_metadata(
-                path.parent.resolve().parent, path.resolve()
+                profile_root, path.resolve()
+            ),
+            # Observations only (#416 P0-4, N8): what this pass actually ran
+            # and what the host run cost, beside the receipt it explains.
+            "runtime_identity": runtime_identity(profile_root),
+            "host_run_metrics": host_run_metrics(
+                profile_root, path.resolve(), loaded_data,
             ),
         }
     _result, receipt, _resume = executor.run(
         jobs=jobs, handlers=handlers,
         mode=mode,
-        context={"snapshot_id": f"{path.stem}:{input_fingerprint(data)}",
+        context={"snapshot_id": f"{path.stem}:{input_identity}",
                  "host_input": path.name},
         cycle_id=str(cycle_id or data.get("cycle_id") or f"cycle-{path.stem}"),
-        run_id=str(data.get("run_id") or f"run-{path.stem}-{input_fingerprint(data)}"),
+        run_id=str(data.get("run_id") or f"run-{path.stem}-{input_identity}"),
         host_claim=host_claim,
         self_improvement=self_improvement_state(
             data, allow_execution=allow_candidate_execution),
@@ -2485,6 +3118,21 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
             data,
             records=journal.read(),
         ),
+        admission_warnings=admission_warnings,
+        admission_quarantine=admission_quarantine,
+        admission_retained=admission_retained,
+        host_work=(
+            data["host_work"] if is_host_work(data) else None
+        ),
+        research_delivery=research_delivery(
+            data,
+            warnings=admission_warnings,
+            quarantine=admission_quarantine,
+        ),
+        admitted_decision=(
+            data["decision"] if isinstance(data.get("decision"), Mapping)
+            else None
+        ),
         **executor_kwargs,
     )
     persist_mutation_proposal(data, journal, receipt)
@@ -2492,13 +3140,14 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
         data,
         journal,
         receipt,
-        all_records=load_journal_records(),
+        all_records=journal.read(),
     )
     persist_instruction_expiry_decisions(data, journal, receipt)
     persist_goal_observations(data, journal, receipt)
     # Persist any lessons the host drew with THIS input. Its conclusion about
     # how it decides would otherwise die with the cycle that produced it,
     # which is the same cold-start problem as memory and theses, one level up.
+    from .lessons import outcome_review_fields
     for index, row in enumerate(data.get("lessons") or ()):
         if not isinstance(row, Mapping):
             continue
@@ -2514,7 +3163,8 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
                      "falsified_if": row.get("falsified_if"),
                      "supersedes": list(row.get("supersedes") or ()),
                      "status": row.get("status", "held"),
-                     "at": cycle_as_of})
+                     "at": cycle_as_of,
+                     **outcome_review_fields(row, data)})
 
     distillation = data.get("memory_distillation")
     if isinstance(distillation, Mapping):
@@ -2699,16 +3349,44 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
         data,
         journal,
         receipt,
-        all_records=load_journal_records(),
+        all_records=journal.read(),
     )
     persist_forecast_assessment(data, journal, receipt)
     persist_forecast_outcomes(
         data,
         journal,
         receipt,
-        all_records=load_journal_records(),
+        all_records=journal.read(),
     )
     persist_adversarial_disputes(data, journal, receipt)
+    from .belief_updates import persist_belief_updates
+    try:
+        persist_belief_updates(data, journal, receipt)
+    except Exception as error:  # noqa: BLE001 - best-effort rows never sink a cycle
+        print(f"belief updates: {type(error).__name__}: {error}")
+    from .theses import persist_thesis_decision, persist_thesis_update
+    try:
+        persist_thesis_update(data, journal, receipt)
+        persist_thesis_decision(data, journal, receipt)
+    except Exception as error:  # noqa: BLE001 - a best-effort section never sinks a cycle
+        print(f"thesis update: {type(error).__name__}: {error}")
+    from .thesis_premises import persist as persist_premise_observations
+    try:
+        persist_premise_observations(data, journal, receipt)
+    except Exception as error:  # noqa: BLE001 - optional scoring never sinks a cycle
+        print(f"thesis premise observation: {type(error).__name__}: {error}")
+    from .thesis_draft_review import persist_draft_reviews
+    try:
+        persist_draft_reviews(data, journal, receipt)
+    except Exception as error:  # noqa: BLE001 - a best-effort section never sinks a cycle
+        print(f"thesis draft review: {type(error).__name__}: {error}")
+    # R9 (runtime/decision_ledger.py): the staging run's recommendation,
+    # payoff and cited thesis, frozen once before any operator answer.
+    from .decision_ledger import persist_decision_freeze
+    try:
+        persist_decision_freeze(data, journal, receipt)
+    except Exception as error:  # noqa: BLE001 - a best-effort record never sinks a cycle
+        print(f"decision freeze: {type(error).__name__}: {error}")
     persist_learning_dispositions(data, journal, receipt)
     persist_worker_research_dispositions(
         data,
@@ -2716,8 +3394,13 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
         receipt,
         profile_root=path.parent.resolve().parent,
     )
+    persist_worker_leads_used(data, journal, receipt)
     if receipt.get("evidence_completeness") != "partial":
         persist_tool_provenance(data, journal, receipt)
+    # Last, so it reads every side effect above; before the manifest,
+    # which hashes it.
+    persist_evaluation_record(data, journal, receipt)
+    verify_learning_disposition_shape(data, journal, receipt)
     persist_cycle_finalization(
         data,
         journal,
@@ -2726,6 +3409,7 @@ def run_one(path: Path, journal: AuditJournal, *, cycle_id: str | None = None,
         required_record_types=required_finalization_record_types(
             data,
             receipt,
+            journal.read(),
         ),
     )
     return receipt
@@ -2843,9 +3527,11 @@ EXECUTION_FAILED = "execution_failed"
 
 def all_host_input_paths(input_dir: Path | str) -> list[Path]:
     """Cycle inputs only, excluding runtime-owned feedback and state files."""
+    from .work_order import NEXT_RUN_FILENAME
     return [
         path for path in sorted(Path(input_dir).glob("*.json"))
-        if path.name != FEEDBACK_FILENAME and not path.name.startswith(".")
+        if path.name not in (FEEDBACK_FILENAME, NEXT_RUN_FILENAME)
+        and not path.name.startswith(".")
     ]
 
 
@@ -2897,7 +3583,11 @@ def execution_status(input_dir: Path | str,
             })
             continue
         try:
-            data = load_input(path)
+            data, _normalized, _semantic_normalized = _load_execution_document(
+                path,
+                input_dir=Path(input_dir),
+                records=records,
+            )
         except (ValueError, TypeError, json.JSONDecodeError) as error:
             rows.append({
                 "input": path.name,
@@ -3075,6 +3765,60 @@ def input_age_minutes(path: Path) -> float | None:
     return (datetime.now(timezone.utc) - committed).total_seconds() / 60.0
 
 
+def _refusal_record_id(path: Path) -> str:
+    fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    return f"host-input-refusal:{path.stem}:{fingerprint}"
+
+
+def refusals_before_gate_window(
+    records: Sequence[Mapping[str, Any]],
+    profile_root: Path,
+) -> dict[str, str]:
+    """Refusals that are final because they predate the current Gate window.
+
+    Each pass re-validates every file still in host_input. When admission is
+    relaxed, content refused weeks ago starts passing and gets executed as if
+    it were new: on 2026-10-13 warn-and-continue ran four cycles from
+    2026-09-29..10-10, writing their stale stages into today's journal.
+    The Gate window is the boundary the operator already uses for "this
+    deployment changed behavior", so a refusal recorded before it stands.
+    Refusals inside the window can still be re-judged after a runtime fix.
+    """
+    from .schedule_ledger import load_schedule_contract
+
+    try:
+        contract = load_schedule_contract(profile_root)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(contract, Mapping):
+        return {}
+    try:
+        window_start = datetime.fromisoformat(
+            str(contract.get("reliability_gate_activation_at") or "")
+            .replace("Z", "+00:00")
+        )
+    except ValueError:
+        return {}
+    if window_start.tzinfo is None:
+        return {}
+    final: dict[str, str] = {}
+    for record in records:
+        if record.get("record_type") != "host_input_refusal":
+            continue
+        payload = record.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        try:
+            at = datetime.fromisoformat(
+                str(payload.get("at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo is not None and at < window_start:
+            final[str(record.get("record_id"))] = str(
+                payload.get("reason") or "")
+    return final
+
+
 def record_refusal(
     journal: AuditJournal,
     path: Path,
@@ -3098,13 +3842,15 @@ def record_refusal(
     CORRECTED file of the same name records a new one.
     """
     fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
-    record_id = f"host-input-refusal:{path.stem}:{fingerprint}"
+    record_id = _refusal_record_id(path)
     if any(r.get("record_id") == record_id for r in journal.read()):
         return False
+    from .held_quantities import redact_diagnostics
+
     payload = {
         "input": path.name,
         "input_sha256_12": fingerprint,
-        "reason": reason,
+        "reason": redact_diagnostics(reason),
         "at": datetime.now(timezone.utc).isoformat(),
     }
     if pass_id:
@@ -3119,12 +3865,79 @@ def record_refusal(
     return True
 
 
+# Desk validation round 5: one field in one accepted input reached one read
+# projection and aborted the pass, so FEEDBACK and NEXT_RUN were never
+# written (the 03:05Z incident, then L32). Every per-pass projection that
+# admission does not read runs through _projection instead.
+_UNAVAILABLE = object()
+
+
+def unavailable_section(error_type: str) -> dict[str, Any]:
+    """The FEEDBACK section written for a projection that raised."""
+    return {
+        "available": False,
+        "projection_error": error_type,
+        "what_this_means": (
+            "The Mac could not compute this section this pass; "
+            "projection_errors names it. Treat it as unknown, not as "
+            "empty: its absence does not mean nothing is open or due."
+        ),
+    }
+
+
+def _projection(
+    errors: list[dict[str, str]],
+    section: str,
+    build: Any,
+    default: Any = _UNAVAILABLE,
+) -> Any:
+    """``build()``, or ``default`` (an unavailable_section by default) when
+    it raises. The section and exception type go to ``errors`` (FEEDBACK
+    projection_errors) and stderr; the message stays out of both because it
+    can quote host input."""
+    try:
+        return build()
+    except Exception as error:  # noqa: BLE001 - one projection must not sink the pass
+        error_type = type(error).__name__
+        errors.append({"section": section, "error": error_type})
+        where = "unknown"
+        for frame in reversed(traceback.extract_tb(error.__traceback__)):
+            if "runtime" in Path(frame.filename).parts:
+                where = f"runtime/{Path(frame.filename).name}:{frame.lineno}"
+                break
+        print(
+            f"PROJECTION FAILED {section}: {error_type} at {where}; "
+            "FEEDBACK and NEXT_RUN still written",
+            file=sys.stderr,
+        )
+        return unavailable_section(error_type) if default is _UNAVAILABLE \
+            else default
+
+
+def _with_standing_lessons(summary: Mapping[str, Any],
+                           profile_root: Path) -> dict[str, Any]:
+    """FEEDBACK lessons plus ``standing``: the active nightly lessons that
+    name no ticker (runtime/nightly_lessons.standing_lessons, #963), which
+    no per-name packet carries. Omitted when there are none; an unreadable
+    book never sinks FEEDBACK."""
+    out = dict(summary)
+    try:
+        from .nightly_lessons import load_lesson_book, standing_lessons
+
+        standing = standing_lessons(load_lesson_book(profile_root))
+    except Exception:  # noqa: BLE001 - advisory input
+        standing = []
+    if standing:
+        out["standing"] = standing
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir",
                         default=str(profile_root() / "host_input"))
     parser.add_argument("--journal", default=None,
-                        help="journal file; defaults to the newest in audit/")
+                        help="journal file; defaults to audit/host-cycle.jsonl")
     parser.add_argument("--status", action="store_true",
                         help="report per-input execution state and exit without running")
     parser.add_argument(
@@ -3168,23 +3981,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.executor_origin is not None else {}
     )
 
-    if args.status:
-        for row in execution_status(args.input_dir, load_journal_records()):
-            print(f"{row['state']:22s} {row['input']:34s} {row['detail']}")
-        return 0
-
     journal_path = (
         Path(args.journal)
         if args.journal
-        else sorted(JOURNAL_DIR.glob("*.jsonl"))[-1]
+        else _journal_dir() / "host-cycle.jsonl"
     )
-    journal = AuditJournal(journal_path)
+    if args.journal is None:
+        audit_scope = _journal_dir()
+    elif journal_path.parent.name == "audit":
+        audit_scope = journal_path.parent
+    else:
+        audit_scope = None
+    journal = AuditJournal(journal_path, audit_dir=audit_scope)
+
+    if args.status:
+        for row in execution_status(args.input_dir, journal.read()):
+            print(f"{row['state']:22s} {row['input']:34s} {row['detail']}")
+        return 0
+
+    # docs/FLEX_DAILY.md: sanitized IBKR book facts from the Mac's private
+    # spool, appended before any input so FEEDBACK and NEXT_RUN see them.
+    from .book_events import book_feed_summary, ingest_for_executor_pass
+    book_ingest = ingest_for_executor_pass(
+        journal, canonical_journal=args.journal is None,
+        executor_origin=args.executor_origin,
+    )
+    if book_ingest.get("appended") or book_ingest.get("rejected"):
+        print(f"book events: {book_ingest}")
+
     profile_directory = Path(args.input_dir).resolve().parent
     refusal_count = sync_rejection_ledger(
-        profile_directory
-        / "host_staging"
-        / "rejected"
-        / "REJECTIONS.jsonl",
+        profile_directory / "host_staging" / "rejected" / "REJECTIONS.jsonl",
         journal,
     )
     if refusal_count:
@@ -3192,6 +4019,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"backfilled {refusal_count} staged refusal record(s) "
             "into the audit journal"
         )
+
+    # Decision cards (#914, runtime/decision_card_file.py): every pass, even
+    # one with no input, so a card from a run that staged nothing is frozen.
+    if args.journal is None:
+        from .decision_card_file import freeze_cards
+        cards = freeze_cards(profile_directory, journal)
+        if cards["appended"] or cards["conflicts"]:
+            print(f"decision cards: {cards}")
 
     # The feedback file lives in the input directory so the host reads it in
     # the same place it writes, but it is the runtime's reply, not an input.
@@ -3216,6 +4051,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     refusals: list[dict[str, Any]] = []
     incomplete_executions: list[dict[str, Any]] = []
     skipped: list[str] = []
+    final_refusals = refusals_before_gate_window(
+        journal.read(),
+        Path(args.input_dir).resolve().parent,
+    )
+    # #416: outcomes dropped because the semantic builder lost the call's
+    # declared stable_ref, recovered from the accepted semantic sources
+    # before this pass's inputs, so the earliest measurement wins.
+    recovered_forecast_outcomes = [] if args.refresh_feedback_only else (
+        recover_stable_ref_outcomes(
+            Path(args.input_dir).resolve().parent, journal,
+            all_records=journal.read()))
+    if recovered_forecast_outcomes:
+        print("recovered forecast outcome(s) dropped for a lost "
+              "stable_ref: " + ", ".join(recovered_forecast_outcomes))
     for path in (() if args.refresh_feedback_only else inputs):
         data: dict[str, Any] | None = None
         cycle_id: str | None = None
@@ -3233,7 +4082,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Each input stands or falls on its own. Raising out of the loop
         # meant one bad file outranked every good one behind it.
         try:
-            data = load_input(path)
+            data, persisted_data, semantic_normalized = _load_execution_document(
+                path,
+                input_dir=Path(args.input_dir),
+                records=journal.read(),
+            )
+            if semantic_normalized:
+                print(
+                    path.name + ": normalized misplaced semantic source "
+                    "in memory before execution"
+                )
             cycle_id = str(args.cycle_id or data.get("cycle_id") or f"cycle-{path.stem}")
             if already_persisted(journal, cycle_id):
                 # Re-running must not append the same cycle twice. But a file
@@ -3293,37 +4151,157 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not requires_finalization:
                     pass
                 elif has_finalization:
-                    persist_mutation_proposal(
-                        data,
-                        journal,
-                        receipt,
-                    )
-                    if (
-                        receipt.get("evidence_completeness")
-                        != "partial"
-                    ):
-                        persist_tool_provenance(
-                            data,
+                    # The original successful run admitted this input
+                    # through admit_with_quarantine before persisting
+                    # anything, so when that quarantined something (e.g.
+                    # a deselected agenda candidate, a dropped decision
+                    # section), the persisted records -- including the
+                    # finalization record's "input" hash -- were computed
+                    # from the QUARANTINED data, never the raw file.
+                    # Recovering a still-incomplete cycle by re-persisting
+                    # from the raw, un-admitted `data` loaded above then
+                    # recomputes a different hash and trips
+                    # cycle_finalization_payload_mismatch (or a
+                    # tool_provenance/forecast_assessment payload
+                    # mismatch) forever, even though the accepted input
+                    # never changed (#416).
+                    #
+                    # The overwhelming majority of already-finalized
+                    # cycles need no reconstruction at all: raw `data` IS
+                    # what was persisted (nothing was quarantined, or
+                    # nothing persist-time cares about was). Recomputing
+                    # every retry's `data` via admission_policy's
+                    # cutover-gated quarantine replay regardless of
+                    # whether it was ever needed changed what dozens of
+                    # untouched historical cycles recompute too -- a
+                    # found-in-production-replay regression. So the raw
+                    # path runs FIRST, unchanged, exactly as before; only
+                    # on an actual mismatch does a second attempt replay
+                    # the receipt's own recorded quarantine actions
+                    # (rather than re-running admission, which could
+                    # refuse on unrelated journal state that accrued
+                    # since) to deterministically reconstruct the exact
+                    # data already committed.
+                    #
+                    # Neither of those covers a cycle whose finalization
+                    # was itself written by a PRIOR run_one pass under the
+                    # CURRENT admission_policy rules (e.g. this receipt
+                    # predates a quarantine-cutover and never ran
+                    # admit_with_quarantine at all, so there is no
+                    # recorded quarantine to replay, yet the first
+                    # finalization-writing pass re-admitted through
+                    # run_one and persisted that). A third attempt
+                    # reproduces exactly that: re-running the CURRENT
+                    # admission on the raw data, the same call run_one
+                    # makes before persisting anything. If admission
+                    # refuses or this also mismatches, the original
+                    # exception from the first attempt is what surfaces
+                    # -- not a new one -- since it is the one closest to
+                    # the ground truth of what is actually missing.
+                    #
+                    # That third attempt validates against the WHOLE
+                    # current journal and clock, so a record appended
+                    # after the finalization (e.g. an opportunity event
+                    # resolving a question one agenda candidate targeted)
+                    # changes what it quarantines and the hash with it:
+                    # one accepted cycle passed for days
+                    # and then failed every pass from 2026-11-01. A fourth
+                    # attempt re-admits against the journal prefix and
+                    # time the finalizing pass admitted at, and is used
+                    # only when its hash equals the recorded one.
+                    def _persist_recovery_effects(candidate: dict[str, Any]) -> None:
+                        persist_mutation_proposal(
+                            candidate,
                             journal,
                             receipt,
                         )
-                    persist_forecast_assessment(
-                        data,
-                        journal,
-                        receipt,
-                    )
-                    persist_cycle_finalization(
-                        data,
-                        journal,
-                        receipt,
-                        input_name=path.name,
-                        required_record_types=(
-                            required_finalization_record_types(
-                                data,
+                        if (
+                            receipt.get("evidence_completeness")
+                            != "partial"
+                        ):
+                            persist_tool_provenance(
+                                candidate,
+                                journal,
                                 receipt,
                             )
-                        ),
-                    )
+                        persist_forecast_assessment(
+                            candidate,
+                            journal,
+                            receipt,
+                        )
+                        persist_evaluation_record(
+                            candidate,
+                            journal,
+                            receipt,
+                        )
+                        verify_learning_disposition_shape(
+                            candidate,
+                            journal,
+                            receipt,
+                        )
+                        persist_cycle_finalization(
+                            candidate,
+                            journal,
+                            receipt,
+                            input_name=path.name,
+                            required_record_types=(
+                                required_finalization_record_types(
+                                    candidate,
+                                    receipt,
+                                    journal.read(),
+                                )
+                            ),
+                        )
+
+                    try:
+                        _persist_recovery_effects(data)
+                    except ValueError as original_mismatch:
+                        reconstructed = normalize_opportunity_research_state_shape(
+                            data,
+                        )
+                        recorded_quarantine_errors = [
+                            str(row["error"])
+                            for row in (
+                                receipt.get("admission_quarantine") or ()
+                            )
+                            if isinstance(row, Mapping) and row.get("error")
+                        ]
+                        if recorded_quarantine_errors:
+                            reconstructed, _ = quarantine_quality_errors(
+                                reconstructed, recorded_quarantine_errors,
+                            )
+                        try:
+                            _persist_recovery_effects(reconstructed)
+                        except ValueError:
+                            try:
+                                admitted = _admit_host_input(
+                                    path, journal, data, persisted_data,
+                                )
+                            except Exception:
+                                admitted = None
+                            readmitted = None
+                            if admitted is not None and not admitted.refused:
+                                try:
+                                    _persist_recovery_effects(admitted.data)
+                                    readmitted = admitted.data
+                                except ValueError:
+                                    readmitted = None
+                            if readmitted is None:
+                                readmitted = _readmit_as_finalized(
+                                    path,
+                                    journal,
+                                    data,
+                                    persisted_data,
+                                    cycle_id=cycle_id,
+                                )
+                                if readmitted is None:
+                                    raise original_mismatch from None
+                                try:
+                                    _persist_recovery_effects(readmitted)
+                                except ValueError:
+                                    raise original_mismatch from None
+                            reconstructed = readmitted
+                        data = reconstructed
                 else:
                     run_one(
                         path,
@@ -3340,6 +4318,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 print(f"{path.name}: already persisted as {cycle_id}, skipping")
                 skipped.append(path.name)
+                continue
+            final_reason = final_refusals.get(_refusal_record_id(path))
+            if final_reason is not None:
+                refusals.append({"input": path.name, "reason": final_reason,
+                                 "first_seen_this_pass": False})
+                print(f"{path.name}: REFUSED (already recorded, before the "
+                      f"current Gate window) {final_reason}")
                 continue
             receipt = run_one(path, journal, cycle_id=cycle_id,
                               allow_candidate_execution=args.allow_candidate_execution,
@@ -3421,7 +4406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     backfilled_forecasts = backfill_forecast_registrations(
         backfill_inputs,
         journal,
-        all_records=load_journal_records(),
+        all_records=journal.read(),
     )
     if backfilled_forecasts:
         print(
@@ -3430,7 +4415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     backfilled_forecast_outcomes = backfill_forecast_outcomes(
         backfill_inputs,
         journal,
-        all_records=load_journal_records(),
+        all_records=journal.read(),
     )
     if backfilled_forecast_outcomes:
         print(
@@ -3441,7 +4426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         backfill_instruction_reconciliations(
             backfill_inputs,
             journal,
-            all_records=load_journal_records(),
+            all_records=journal.read(),
         )
     )
     if backfilled_instruction_reconciliations:
@@ -3455,6 +4440,76 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"backfilled {backfilled_disputes} adversarial dispute "
             "record(s) from accepted inputs")
+    # #416 Phase 2a: score matured sec_xbrl forecasts from SEC filings once
+    # per executor pass, after every cycle is processed and before FEEDBACK
+    # is generated so FEEDBACK reflects the resolutions. Never part of
+    # admission or replay; disabled by SOVEREIGN_FORECAST_RESOLVER=0 and,
+    # by default, for every runner except the local primary executor.
+    if not args.refresh_feedback_only:
+        from .forecast_resolver import run_executor_pass
+        run_executor_pass(journal, executor_origin=args.executor_origin)
+        # runtime/self_set_goals.py: close Mac-graded goals whose deadline
+        # passed, from the journal as it stood at the deadline. Appends
+        # nothing before the first such goal exists.
+        from .self_set_goals import persist_goal_grades
+        try:
+            goal_grades = persist_goal_grades(
+                journal, now=datetime.now(timezone.utc))
+        except Exception as error:  # noqa: BLE001 - grading must not sink the pass
+            print(f"goal grading: {type(error).__name__}: {error}")
+        else:
+            if goal_grades["created"]:
+                print(f"graded {len(goal_grades['created'])} goal(s): "
+                      + ", ".join(goal_grades["created"]))
+            for record_id in goal_grades["conflicts"]:
+                print(f"goal grading: CONFLICT {record_id}; existing record "
+                      "differs, refused to rewrite")
+    # #416 Phase 2b: evaluation outcomes are later facts. Appended after
+    # every cycle is finalized and every outcome is persisted, caused by the
+    # evaluation record, so no finalization manifest changes. Skipped, like
+    # the backfills, while a cycle is incomplete.
+    if not incomplete:
+        evaluation_outcomes = persist_evaluation_outcomes(journal)
+        if evaluation_outcomes["created"]:
+            print(
+                f"appended {len(evaluation_outcomes['created'])} "
+                "evaluation outcome record(s)")
+        for record_id in evaluation_outcomes["late_measurements"]:
+            print(
+                f"evaluation_outcomes: {record_id} stays unmeasured; its "
+                "forecast was measured after the window closed")
+        for record_id in evaluation_outcomes["conflicts"]:
+            print(
+                f"evaluation_outcomes: CONFLICT {record_id}; existing "
+                "record differs, refused to rewrite")
+        # #416 Phase 5: advisory checks of operator-approved rules, appended
+        # the same way. Nothing is written until a rule is approved.
+        from .decision_rules import persist_rule_checks
+        rule_checks = persist_rule_checks(
+            journal, profile_root=Path(args.input_dir).resolve().parent)
+        if rule_checks["created"]:
+            print(
+                f"appended {len(rule_checks['created'])} rule check "
+                "record(s)")
+        for record_id in rule_checks["conflicts"]:
+            print(
+                f"rule_checks: CONFLICT {record_id}; existing record "
+                "differs, refused to rewrite")
+        for warning in rule_checks["warnings"][:5]:
+            print(f"rule_checks: {warning}")
+        # Stage 4 prospective shadow of proposed rules, appended the same way
+        # for decisions from RULE_SHADOW_START. It binds nothing.
+        from .decision_rules import persist_rule_shadows
+        rule_shadows = persist_rule_shadows(
+            journal, profile_root=Path(args.input_dir).resolve().parent)
+        if rule_shadows["created"]:
+            print(
+                f"appended {len(rule_shadows['created'])} rule shadow "
+                "record(s)")
+        for record_id in rule_shadows["conflicts"]:
+            print(
+                f"rule_shadows: CONFLICT {record_id}; existing record "
+                "differs, refused to rewrite")
     # Advance the truncation mark after any work. It is monotonic, so this
     # cannot launder a truncation by running afterwards; it only ever records
     # that the journal has been at least this long.
@@ -3468,10 +4523,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .recommendations import summarise
     from .reliability import operational_reliability
     from .decision_outcomes import summarise as outcome_summary
+    from .decision_cards import (
+        load_dispositions, load_instruction_answers,
+        summarise_with_epoch_cards,
+    )
+    from .instruction_chain import CandidateArchives
     from .calibration_dataset import empirical_calibration_summary
+    from .calibration_forecasts import (
+        calibration_summary, default_event_history,
+    )
     from .delivery_acceptance import acceptance_status
     from .governance import summarise_goal_attribution, summarise_goals
+    from .self_set_goals import with_mac_grading
+    from .belief_updates import summarise as belief_update_summary
     from .lessons import summarise as lesson_summary
+    from .decision_rules import summarise as rules_summary
     from .memory import (
         active_memory,
         latest_distillation_evaluation,
@@ -3479,39 +4545,82 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     from .market_sessions import latest_market_sessions
     from .theses import summarise as thesis_summary
+    from .thesis_premises import calibration as premise_calibration
     from .strategy_coverage import (
         candidates_for, coverage, load_accepted_inputs, open_experiments,
         recent_reasoning, research_agenda_summary, source_coverage)
+    from .research_tree import load_all_accepted_inputs, research_tree_summary
     from .tool_inventory import tool_inventory_feedback
     records = journal.read()
     recent_inputs, recent_input_selection = load_accepted_inputs(
         args.input_dir, records)
-    research_root = Path(args.input_dir).resolve().parent
+    all_accepted_inputs = load_all_accepted_inputs(args.input_dir, records)
+    # Results calendar (runtime/results_calendar.py): last and next results
+    # per held name from SEC, IR calendars and accepted host research,
+    # journaled on change before FEEDBACK and NEXT_RUN read the theses.
+    # Mac primary only, never in a FEEDBACK-only refresh; never fatal.
+    if not args.refresh_feedback_only:
+        from .results_calendar import run_executor_pass as results_pass
+        calendar_report = results_pass(
+            journal, executor_origin=args.executor_origin,
+            canonical_journal=args.journal is None,
+            accepted_inputs=all_accepted_inputs)
+        if calendar_report and calendar_report.get("written"):
+            records = journal.read()
+        # Thesis scores (runtime/thesis_scores.py): where the price landed
+        # against each thesis band after results, once per version and
+        # results date. Mac primary only; no network; never fatal.
+        from .thesis_scores import run_executor_pass as thesis_score_pass
+        if thesis_score_pass(
+                journal, executor_origin=args.executor_origin,
+                canonical_journal=args.journal is None):
+            records = journal.read()
+    profile_directory = Path(args.input_dir).resolve().parent
+    # Read-only: refused and pending candidates name the real creator of an
+    # instruction and the broker effects of a failed publication.
+    candidate_archives = CandidateArchives(profile_directory / "host_staging")
     active_incidents = get_active_incidents(records)
 
     # Replay all historical records chronologically to catch transient failures
     # Determine now for consistent stale/future annotations
     observed_now = datetime.now(timezone.utc)
+    
+    # Projections below run through _projection: one that raises becomes an
+    # unavailable section named in FEEDBACK projection_errors, and the pass
+    # still writes FEEDBACK and NEXT_RUN. Left unwrapped on purpose: the
+    # accepted-input loaders above (every section would read as empty),
+    # get_active_incidents, research_inbox_summary and
+    # persist_worker_projection (admission binds worker leads to the
+    # persisted projection, runtime/worker_projection.py), and the template
+    # cutover flags (operator configuration and the clock, no host data).
+    projection_errors: list[dict[str, str]] = []
 
-    worker_records = research_inbox_all_records_by_worker(
-        research_root,
-        now=observed_now,
-    )
-    known_ids = get_known_incident_ids(records)
-    active_ids = set(active_incidents.keys())
-    events = replay_worker_incidents_from_records(
-        worker_records,
-        known_incident_ids=known_ids,
-        active_incident_ids=active_ids,
-        active_incidents=active_incidents,
-    )
+    def projection(section: str, build: Any, default: Any = _UNAVAILABLE):
+        return _projection(projection_errors, section, build, default)
 
-    # Apply stale detection only to latest records (not historical)
-    events = apply_stale_detection_latest_only(
-        worker_records,
-        active_incidents,
-        events,
-    )
+    def replay_worker_incidents() -> tuple[dict[str, Any], list[Any]]:
+        worker_records = research_inbox_all_records_by_worker(
+            profile_directory, now=observed_now)
+        known_ids = get_known_incident_ids(records)
+        active_ids = set(active_incidents.keys())
+        events = replay_worker_incidents_from_records(
+            worker_records,
+            known_incident_ids=known_ids,
+            active_incident_ids=active_ids,
+            active_incidents=active_incidents,
+        )
+        # Apply stale detection only to latest records (not historical)
+        events = apply_stale_detection_latest_only(
+            worker_records,
+            active_incidents,
+            events,
+        )
+        return worker_records, events
+
+    # A replay that raises appends no incident this pass, so the projection
+    # below reads the incidents the journal already holds.
+    worker_records, events = projection(
+        "worker_incident_replay", replay_worker_incidents, ({}, []))
 
     for event in events:
         if event["event_type"] == "open":
@@ -3532,72 +4641,384 @@ def main(argv: Sequence[str] | None = None) -> int:
         records = journal.read()
         active_incidents = get_active_incidents(records)
     research_inbox = research_inbox_summary(
-        research_root,
+        profile_directory,
         now=observed_now,
         active_incidents=active_incidents,
     )
     persist_worker_projection(research_inbox, journal)
-    from .next_candidate_template import build_next_candidate_template
-    next_candidate_template = build_next_candidate_template(
-        records,
-        research_inbox=research_inbox,
-        profile_root=profile_root_for_journal(journal.path),
+    # Thesis drafts in research_inbox are journaled once (so a host
+    # thesis_update can adopt one by id, replay-stably) and every recorded
+    # version is rendered to theses/<SYM>.md (runtime/theses.py).
+    from .theses import persist_thesis_drafts, render_theses
+    if projection("thesis_drafts", lambda: persist_thesis_drafts(
+            profile_directory, journal), 0):
+        records = journal.read()
+    projection("thesis_render", lambda: render_theses(
+        records, profile_directory / "theses"), [])
+    # Scan candidates (runtime/scan_candidates.py): every LEAPs-scan name,
+    # ticker discovery lead and finalist panel is journaled once, so the
+    # candidates view outlives the research_inbox records.
+    from .scan_candidates import (
+        dispositions_from_runs, persist_scan_candidates, recent_held,
+        summarise as scan_candidates_summary)
+    inbox_rows = [row for rows in worker_records.values() for row in rows]
+    if projection("scan_candidates_journal", lambda: persist_scan_candidates(
+            inbox_rows, journal, now=observed_now), 0):
+        records = journal.read()
+    worker_ceremony_retired = worker_ceremony_template_retired(
+        observed_now, profile_root=profile_directory,
     )
-    feedback = write_feedback(
-        Path(args.input_dir), accepted=accepted, refusals=refusals,
-        skipped=skipped, incomplete_executions=incomplete_executions,
-        open_recommendations=summarise(records),
-        strategy_coverage=coverage(recent_inputs),
-        source_coverage=source_coverage(recent_inputs),
-        recent_reasoning=recent_reasoning(recent_inputs),
-        decision_repetition=decision_repetition_feedback(records),
-        research_agenda=research_agenda_summary(recent_inputs),
-        market_scout=market_scout_summary(records),
-        candidate_registry=candidate_registry_summary(records),
-        opportunity_ledger=opportunity_ledger_summary(records),
-        forecast_ledger=forecast_ledger_summary(records),
-        forecast_assessment=forecast_assessment_summary(records),
-        forecast_outcomes=forecast_outcome_summary(records),
-        instruction_reconciliation=instruction_reconciliation_summary(
-            records),
-        instruction_expiry=instruction_expiry_summary(
+    research_agenda_retired = research_agenda_template_retired(
+        observed_now, profile_root=profile_directory,
+    )
+    compact_stage_template = compact_stage_template_enabled(
+        observed_now, profile_root=profile_directory,
+    )
+    market_scout_retired = market_scout_template_retired(
+        observed_now, profile_root=profile_directory,
+    )
+    learning_dispositions_sparse = learning_dispositions_template_sparse(
+        observed_now, profile_root=profile_directory,
+    )
+    worker_lead_test = projection(
+        "worker_lead_test",
+        lambda: compute_worker_lead_test_status(
+            records,
+            projected=[
+                row for row in research_inbox.get("items", ())
+                if isinstance(row, Mapping)
+            ],
+            retired=worker_ceremony_retired,
+        ),
+    )
+    from .next_candidate_template import (
+        build_next_candidate_template,
+        build_next_work_template,
+    )
+    from .candidate_agenda_cutover import candidate_agenda_delta_applies
+    next_candidate_template = projection(
+        "next_candidate_template",
+        lambda: build_next_candidate_template(
+            records,
+            research_inbox=research_inbox,
+            profile_root=profile_root_for_journal(journal.path),
+            worker_lead_test=worker_lead_test,
+            worker_ceremony_retired=worker_ceremony_retired,
+            research_agenda_retired=research_agenda_retired,
+            compact_stage_status=compact_stage_template,
+            market_scout_retired=market_scout_retired,
+            learning_dispositions_sparse=learning_dispositions_sparse,
+            candidate_agenda_delta=candidate_agenda_delta_applies(
+                {"as_of": observed_now.isoformat()}, profile_root=profile_directory,
+            ),
+            reopen_links=reopen_links_published(observed_now),
+            preflight=host_preflight(
+                observed_now.isoformat(),
+                compact_stage_status=compact_stage_template,
+            ),
+        ),
+    )
+    next_work_template = projection(
+        "next_work_template",
+        lambda: build_next_work_template(records, profile_root=profile_directory),
+    )
+    from .repair_work import repair_plans
+    repair_work = projection(
+        "repair",
+        lambda: repair_plans(profile_directory, records=records, now=observed_now),
+        [],
+    )
+
+    # Passing strikes (runtime/passing_strikes.py, DQ4): per name with a
+    # recorded thesis, the strikes of the newest accepted chain read that
+    # pass under it, derived every pass and never stored. FEEDBACK theses,
+    # the decision ledger rows and their cards show the line.
+    from .passing_strikes import (
+        annotate_cards as passing_cards, annotate_ledger as passing_ledger,
+        derive as derive_passing,
+    )
+    passing_strikes = projection("passing_strikes", lambda: derive_passing(
+        records, now=observed_now, accepted_inputs=all_accepted_inputs,
+        profile_root=profile_directory), {})
+
+    # Every card's epochs, for NEXT_RUN fill_observations (L51); empty when
+    # the cards fail, then the rows name their epoch only.
+    epoch_cards: dict[tuple[str, str], dict[str, Any]] = {}
+    # Every card and its cycles, for the decision ledger below.
+    ledger_inputs: dict[str, Any] = {}
+    ledger_answers: list[dict[str, Any]] = []
+
+    def build_decision_cards() -> dict[str, Any]:
+        operator_dispositions, disposition_warnings = load_dispositions(
+            profile_directory / "operator" / "dispositions.jsonl"
+        )
+        if disposition_warnings:
+            print(
+                f"{len(disposition_warnings)} malformed operator disposition "
+                "line(s) skipped: " + "; ".join(disposition_warnings[:5])
+            )
+        instruction_answers, answer_warnings = load_instruction_answers(
+            profile_directory / "operator" / "instruction_answers.jsonl"
+        )
+        if answer_warnings:
+            print(
+                f"{len(answer_warnings)} malformed operator instruction "
+                "answer line(s) skipped: " + "; ".join(answer_warnings[:5])
+            )
+        summary, cards_by_epoch = summarise_with_epoch_cards(
+            records, dispositions=operator_dispositions,
+            instruction_answers=instruction_answers,
+            provenance=candidate_archives, ledger=ledger_inputs,
+        )
+        ledger_answers.extend(instruction_answers)
+        epoch_cards.update(cards_by_epoch)
+        return summary
+
+    decision_cards = projection("decision_cards", build_decision_cards)
+
+    def build_decision_ledger() -> dict[str, Any]:
+        """runtime/decision_ledger.py: the operator's verdict on every
+        decision card, from the cards built above."""
+        from .decision_ledger import (
+            DecisionCardsUnavailable, StagingSources, ledger_rows,
+            monthly_mark_status, summarise as ledger_summary,
+        )
+        from .thesis_scores import summarise as thesis_score_summary
+        if "cards" not in ledger_inputs:
+            raise DecisionCardsUnavailable()
+        rows = ledger_rows(
+            ledger_inputs["cards"], records,
+            card_cycles=ledger_inputs["card_cycles"],
+            instruction_answers=ledger_answers,
+            sources=StagingSources(profile_directory,
+                                   accepted_inputs=all_accepted_inputs,
+                                   archives=candidate_archives))
+        ledger_inputs["rows"] = passing_ledger(rows, passing_strikes)
+        return ledger_summary(
+            rows, now=observed_now,
+            thesis_scores=thesis_score_summary(records, now=observed_now),
+            monthly_mark=monthly_mark_status(private_state_dir(
+                args.executor_origin,
+                canonical_journal=args.journal is None)))
+
+    decision_ledger = projection("decision_ledger", build_decision_ledger)
+    from .decision_cards import MAX_FEEDBACK_BYTES as CARDS_MAX_BYTES
+    projection("passing_strikes_cards", lambda: passing_cards(
+        decision_cards, ledger_inputs.get("rows", ()), passing_strikes,
+        max_bytes=CARDS_MAX_BYTES), None)
+
+    def build_active_memory() -> dict[str, Any]:
+        items = active_memory(records)
+        return {"count": len(items), "items": items}
+
+    feedback_sections = {
+        "open_recommendations": lambda: summarise(
+            records, provenance=candidate_archives),
+        "strategy_coverage": lambda: coverage(recent_inputs),
+        "source_coverage": lambda: source_coverage(recent_inputs),
+        "recent_reasoning": lambda: recent_reasoning(recent_inputs),
+        "decision_repetition": lambda: decision_repetition_feedback(records),
+        "research_agenda": lambda: research_agenda_summary(
+            recent_inputs, template_retired=research_agenda_retired,
+        ),
+        "research_tree": lambda: research_tree_summary(all_accepted_inputs),
+        "market_scout": lambda: market_scout_summary(
+            records, template_retired=market_scout_retired,
+        ),
+        "candidate_registry": lambda: candidate_registry_summary(records),
+        # A name the broker statement settled an assignment or exercise
+        # for says so on its items (runtime/book_events.py settled_events).
+        "opportunity_ledger": lambda: with_broker_settled(
+            opportunity_ledger_summary(records),
+            settled_events_of(records)),
+        "forecast_ledger": lambda: forecast_ledger_summary(records),
+        "forecast_assessment": lambda: forecast_assessment_summary(records),
+        "evaluation_summary": lambda: evaluation_summary(records),
+        "forecast_outcomes": lambda: forecast_outcome_summary(records),
+        "forecast_calibration": lambda: calibration_summary(
+            records, profile_root=profile_directory, now=observed_now,
+            event_history=default_event_history()),
+        "instruction_reconciliation": lambda: (
+            instruction_reconciliation_summary(records)),
+        "instruction_expiry": lambda: instruction_expiry_summary(
             records,
             latest_input=(
                 recent_inputs[-1] if recent_inputs else None
             ),
             recent_inputs=recent_inputs,
         ),
-        empirical_calibration=empirical_calibration_summary(records),
-        research_value_census=research_value_census(records),
-        research_inbox=research_inbox,
-        worker_research_adoption=worker_research_adoption_summary(
-            records
+        "empirical_calibration": lambda: {
+            **empirical_calibration_summary(records),
+            "thesis_premises": premise_calibration(records),
+        },
+        "research_value_census": lambda: research_value_census(records),
+        "worker_research_adoption": lambda: worker_research_adoption_summary(
+            records,
+            ceremony_retired=worker_ceremony_retired,
         ),
-        learning_dispositions=learning_disposition_summary(records),
-        goals=summarise_goals(records),
-        goal_attribution=summarise_goal_attribution(records),
+        "learning_dispositions": lambda: learning_disposition_summary(records),
+        "goals": lambda: with_mac_grading(
+            summarise_goals(records), records, now=observed_now),
+        "goal_attribution": lambda: summarise_goal_attribution(records),
+        "reliability": lambda: operational_reliability(
+            records, journal_path=journal_path),
+        "open_experiments": lambda: open_experiments(recent_inputs),
+        "theses": lambda: thesis_summary(
+            records, now=observed_now, profile_root=profile_directory,
+            passing=passing_strikes),
+        "scan_candidates": lambda: scan_candidates_summary(
+            records, now=observed_now, inbox_records=inbox_rows,
+            held=recent_held(records, all_accepted_inputs, now=observed_now),
+            dispositions=dispositions_from_runs(all_accepted_inputs)),
+        "decision_outcomes": lambda: outcome_summary(recent_inputs),
+        "belief_updates": lambda: belief_update_summary(
+            records, now=observed_now),
+        "lessons": lambda: _with_standing_lessons(
+            lesson_summary(records), profile_directory),
+        "rules": lambda: rules_summary(records, profile_root=profile_directory),
+        "research_candidates": lambda: candidates_for(recent_inputs),
+        "active_memory": build_active_memory,
+        "research_memory": lambda: research_memory(records),
+        "memory_distillation": lambda: (
+            latest_distillation_evaluation(records)),
+        "mutation_proposals": lambda: mutation_proposal_summary(records),
+        "tool_inventory": lambda: tool_inventory_feedback(
+            records, journal_path=journal_path),
+        "tool_probation": lambda: tool_probation_summary(records),
+        "tool_provenance": lambda: latest_tool_provenance(records),
+        "market_sessions": lambda: latest_market_sessions(records),
+        "mechanical_analysis": lambda: latest_mechanical_analysis(records),
+        "delivery_probes": lambda: acceptance_status(records),
+        "admission": lambda: admission_feedback(records),
+        # The latest reviewed day's outputs read as the operator would,
+        # counts only (runtime/output_review.py; the private report with
+        # each item is ops/daily_output_review.py).
+        "output_review": lambda: output_review_feedback(
+            records, profile_root=profile_directory, now=observed_now),
+    }
+    sections = {
+        name: projection(name, build)
+        for name, build in feedback_sections.items()
+    }
+    # with_refusal_corrections reads this as a join, so a failure omits it.
+    refusal_corrections = projection(
+        "refusal_corrections",
+        lambda: refusal_correction_join(records),
+        None,
+    )
+    # Deletions the cards recorded from archived runs' own delete and
+    # read-back: a refused row resubmitting one says so.
+    from .decision_cards import recorded_host_deletions
+    recorded_deletions = projection(
+        "recorded_deletions",
+        lambda: recorded_host_deletions(ledger_inputs.get("cards") or ()),
+        [])
+    # The book feed (before the feedback, for its reconciliation word and
+    # fill observations, which FEEDBACK carries for NEXT_RUN to point to).
+    # No feed reads as a missing book: put_cash_coverage stays unknown.
+    from .work_order import book_diagnostics
+    book_feed = projection(
+        "book_feed", lambda: book_feed_summary(
+            records, instruction_cards=epoch_cards), None)
+    from .risk_followthrough import summary as risk_followthrough_summary
+    risk_rows = projection(
+        "risk_followthrough", lambda: risk_followthrough_summary(
+            state_dir=private_state_dir(
+                args.executor_origin, canonical_journal=args.journal is None),
+            next_run=Path(args.input_dir) / "NEXT_RUN.json",
+            candidates=all_accepted_inputs, records=records,
+            now=datetime.now(timezone.utc)), []) if isinstance(book_feed, dict) else []
+    if isinstance(book_feed, dict):
+        book_feed["risk_followthrough"] = risk_rows
+    feedback = write_feedback(
+        Path(args.input_dir), accepted=accepted, refusals=refusals,
+        refusal_corrections=refusal_corrections,
+        recorded_deletions=recorded_deletions,
+        skipped=skipped, incomplete_executions=incomplete_executions,
+        refresh_only=args.refresh_feedback_only,
+        research_inbox=research_inbox,
+        worker_lead_test=worker_lead_test,
         recent_input_selection=recent_input_selection,
-        reliability=operational_reliability(
-            records, journal_path=journal_path),
-        open_experiments=open_experiments(recent_inputs),
-        theses=thesis_summary(),
-        decision_outcomes=outcome_summary(recent_inputs),
-        lessons=lesson_summary(records),
-        research_candidates=candidates_for(recent_inputs),
-        active_memory={"count": len(active_memory(records)),
-                       "items": active_memory(records)},
-        research_memory=research_memory(records),
-        memory_distillation=latest_distillation_evaluation(records),
-        mutation_proposals=mutation_proposal_summary(records),
-        tool_inventory=tool_inventory_feedback(
-            records, journal_path=journal_path),
-        tool_probation=tool_probation_summary(records),
-        tool_provenance=latest_tool_provenance(records),
-        market_sessions=latest_market_sessions(records),
-        mechanical_analysis=latest_mechanical_analysis(records),
-        delivery_probes=acceptance_status(records),
-        next_candidate_template=next_candidate_template)
+        decision_cards=decision_cards,
+        decision_ledger=decision_ledger,
+        risk_followthrough=risk_rows,
+        next_candidate_template=next_candidate_template,
+        next_work_template=next_work_template,
+        repair_work=repair_work,
+        projection_errors=projection_errors,
+        **book_diagnostics(book_feed),
+        **sections)
     print(f"feedback for the host written to {feedback}")
+    from .feedback_diet import load_read_model
+    from .work_order import write_next_run
+    # The Mac's full read model (runtime/feedback_diet.py), not the host's
+    # trimmed FEEDBACK.json.
+    try:
+        feedback_payload = load_read_model(feedback)
+    except (OSError, json.JSONDecodeError):
+        feedback_payload = {}
+    # Accepted cycles from the last two days, so a duty performed early in
+    # its window stays done after later runs (FEEDBACK keeps only 3).
+    recent_cycle_ids = [
+        str(record["payload"].get("cycle_id"))
+        for record in records
+        if record.get("record_type") == "cycle_receipt"
+        and isinstance(record.get("payload"), Mapping)
+        and str(record["payload"].get("cycle_id", "")) >= (
+            "cycle-" + (datetime.now(timezone.utc) - timedelta(days=2))
+            .strftime("%Y%m%dT%H%M%S")
+        )
+    ]
+    if isinstance(book_feed, dict):
+        state_dir = private_state_dir(
+            args.executor_origin, canonical_journal=args.journal is None)
+        book_feed["call_coverage"] = projection(
+            "call_coverage", lambda: call_coverage_summary(
+                records, now=datetime.now(timezone.utc),
+                state_dir=state_dir, archives=candidate_archives), None)
+        # The Mac's roll verdict per in-the-money short option, this pass
+        # (runtime/roll_verdicts.py): the roll_run duty's mac_verdicts.
+        from .roll_verdicts import roll_verdicts_summary
+
+        book_feed["roll_verdicts"] = projection(
+            "roll_verdicts", lambda: roll_verdicts_summary(
+                records, state_dir=state_dir,
+                accepted_inputs=all_accepted_inputs,
+                now=datetime.now(timezone.utc)), None)
+        from .stress_close import summary as stress_close_summary
+
+        book_feed["stress_close"] = projection(
+            "stress_close", lambda: stress_close_summary(
+                state_dir=state_dir,
+                next_run=Path(args.input_dir) / "NEXT_RUN.json",
+                accepted_inputs=all_accepted_inputs,
+                now=datetime.now(timezone.utc)), None)
+    def _coverage_symbols() -> list[str]:
+        # Symbols only, the five largest exposures. Figures stay in the
+        # book read. A missing book leaves the public results order.
+        try:
+            from ops.thesis_targets import held_exposure_order
+            from .held_quantities import BOOK_NAME, private_root
+            book = private_root() / BOOK_NAME
+            return [name for name in held_exposure_order(book)[:5]
+                    if isinstance(name, str)]
+        except Exception:  # noqa: BLE001 - no book, no coverage list
+            return []
+
+    next_run = write_next_run(
+        Path(args.input_dir), feedback=feedback_payload,
+        recent_cycle_ids=recent_cycle_ids,
+        book_feed=book_feed,
+        accepted_inputs=recent_inputs,
+        executor_origin=args.executor_origin,
+        records=records,
+        history_inputs=all_accepted_inputs,
+        inbox_records=[
+            row for rows in worker_records.values() for row in rows],
+        projection_errors=projection_errors,
+        coverage_order=_coverage_symbols(),
+    )
+    print(f"work order for the host written to {next_run}")
     if ran == 0 and not refused and not incomplete:
         print("every input was already persisted; no cycle receipt added")
     if refused or incomplete:

@@ -356,7 +356,8 @@ class ForecastValidationTests(unittest.TestCase):
                     "opportunity_id": "opportunity-one",
                     "metric": {
                         "name": "instrument_price",
-                        "source": {"stable_ref": "ibkr://price/ONE"},
+                        "source": {"stable_ref": "ibkr://price/ONE",
+                               "tool": "Interactive Brokers (IBKR)"},
                     },
                     "horizon": {
                         "target_at": "2026-09-18T16:00:00Z",
@@ -373,7 +374,8 @@ class ForecastValidationTests(unittest.TestCase):
                     "opportunity_id": "opportunity-one",
                     "metric": {
                         "name": "instrument_price",
-                        "source": {"stable_ref": "ibkr://price/ONE"},
+                        "source": {"stable_ref": "ibkr://price/ONE",
+                               "tool": "Interactive Brokers (IBKR)"},
                     },
                     "horizon": {
                         "target_at": "2026-09-19T16:00:00Z",
@@ -558,7 +560,10 @@ class ForecastPersistenceTests(unittest.TestCase):
         second["opportunity_updates"] = []
         self.execute(second, "second.json")
 
-        summary = forecast_ledger_summary(self.journal.read())
+        summary = forecast_ledger_summary(
+            self.journal.read(),
+            now=datetime(2026, 10, 3, 19, tzinfo=timezone.utc),
+        )
         self.assertEqual(summary["total"], 2)
         self.assertEqual(summary["open_count"], 2)
         self.assertEqual(summary["measured_count"], 0)
@@ -756,3 +761,71 @@ class ForecastPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BlockedDecisionForecastTests(unittest.TestCase):
+    def test_no_decision_stage_means_no_registration_instead_of_a_crash(self):
+        import tempfile
+        from pathlib import Path
+        from .audit_store import AuditJournal
+        from .forecasts import persist_forecast_registrations
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = AuditJournal(Path(tmp) / "j.jsonl")
+            data = {
+                "cycle_id": "cycle-x",
+                "forecast_registrations": [{"forecast_id": "f-1"}],
+            }
+            self.assertEqual(
+                persist_forecast_registrations(
+                    data, journal, {"cycle_id": "cycle-x"},
+                ),
+                0,
+            )
+            self.assertEqual(journal.read(), [])
+
+
+class DueForecastsAreNeverCutTests(unittest.TestCase):
+    """2026-10-30: forecast-qqy-q3-operating-margin-20261026-r1 was the 13th
+    newest registration. FEEDBACK's ledger showed the newest 12 and NEXT_RUN
+    built due_forecasts from them, so a forecast past its target with its
+    window still open was never asked for."""
+
+    NOW = datetime(2026, 10, 30, 9, tzinfo=timezone.utc)
+
+    def ledger(self, now):
+        from .test_forecast_outcomes import forecast_payload
+
+        def registered(number, target_at):
+            forecast_id = f"forecast-{number:02d}"
+            return {"record_id": f"forecast:{forecast_id}",
+                    "record_type": "forecast_registered",
+                    "payload": forecast_payload(
+                        forecast_id=forecast_id, horizon={
+                            "label": "results", "target_at": target_at,
+                            "observation_window_seconds": 172800})}
+
+        records = [registered(0, "2026-10-29T20:00:00Z"), *(
+            registered(number, "2026-11-04T15:00:00Z")
+            for number in range(1, 13))]
+        return forecast_ledger_summary(records, now=now)
+
+    def test_an_older_due_forecast_is_shown_and_due(self):
+        from .work_order import _build_due_forecasts
+
+        ledger = self.ledger(self.NOW)
+        shown = [item["forecast_id"] for item in ledger["items"]]
+        self.assertEqual((len(shown), ledger["not_shown"]), (12, 1))
+        self.assertIn("forecast-00", shown)
+        self.assertNotIn("forecast-01", shown)
+        self.assertEqual(
+            [row["forecast_id"] for row in _build_due_forecasts(
+                ledger["items"], self.NOW)], ["forecast-00"])
+
+    def test_a_closed_window_is_not_due_and_not_kept(self):
+        from .work_order import _build_due_forecasts
+
+        later = datetime(2026, 11, 1, 9, tzinfo=timezone.utc)
+        ledger = self.ledger(later)
+        shown = [item["forecast_id"] for item in ledger["items"]]
+        self.assertNotIn("forecast-00", shown)
+        self.assertEqual(_build_due_forecasts(ledger["items"], later), [])

@@ -6,9 +6,125 @@ The Sovereign Investment System is **LLM-first**. The language model is the auto
 
 The scheduled ChatGPT task is the production cognitive host. It uses connected IBKR for fresh brokerage/account observations and GitHub for durable memory and versioning.
 
+## Operator-authorized AI instruction drafts (2026-10-16)
+
+The operator authorizes creating saved, non-transmitting IBKR AI instruction
+drafts through the existing connector when the host's research and full
+decision review support a specific recommendation. This is not permission
+to create, modify, cancel, submit or transmit live orders. The operator
+reviews and submits any order manually. Do not request a new IBKR client
+authorization as part of this workflow.
+
+Gates A/B describe operational reliability; passing them is not permission
+to draft and is not a prerequisite for a justified instruction. Focused
+research can lead to a full review; it must not become a permanent
+`researching` loop because the prior job was focused. If no recommendation
+is supported, explain the specific missing evidence or decision condition.
+Never create a dummy instruction merely to demonstrate delivery.
+Start full review from the fresh `next_candidate_template`; do not carry
+the top-level `host_work` object into it, because that selects focused mode.
+
+Read existing instructions before creating a new draft. Do not duplicate,
+amend or delete an existing draft without the operator's instruction.
+After one create call, read back the saved instructions and verify the
+returned ID and terms. Report only the actual ID, URL and verification
+returned by the connector; do not invent staging or order execution.
+Use that post-create read as the current `saved_instructions` evidence and
+`order_instructions`, not the earlier empty list. Give distinct calls
+distinct IDs. `order_submission_used` remains false because a saved draft
+does not transmit an order.
+
+If GitHub publication subsequently fails, a verified broker draft may
+already exist. Report it separately from the unverified repository
+lifecycle; do not create it again to repair publication. Draft instructions
+must never be used as a relay for a blocked repository write. Actual
+connector permissions and explicit safety denials remain authoritative.
+
 ## Host responsibilities
 
-For each cycle the LLM host owns:
+An hourly wake need not be a complete review of every cognitive stage.
+For a focused job, use `FEEDBACK.next_work_template` and the `host_work`
+record. The host chooses its focus, records actual progress, and resumes
+from the last finalized continuation exposed in `FEEDBACK.host_work`.
+This is canonical host-input schema 5, with exactly portfolio evidence,
+host work and decision stages. It cannot recommend a trade, run an
+experiment, or promote learning artifacts without the full review below.
+The Mac never authors the research or chooses a focus.
+
+Execution completion, account-evidence completeness and research delivery
+are different facts. `admission.research_delivery` reports content changed
+by quarantine, not research truth. Focused work is not certified as a
+completed full-cognitive-cycle by the existing Gates.
+
+### Focused-work contract
+
+Choose a useful job from current evidence and the previous continuation,
+not a fixed menu or hourly rotation. Preserve its work ID while continuing
+the same investigation; cite its finalized source cycle in
+`resumes_cycle_id`. If a different job is more useful, start a new work ID
+and explain the change of focus in the result. The runtime does not rank or
+select work.
+
+Fill `next_work_template.host_work` with the host's actual question, result,
+evidence and next step. Leave no placeholders. `in_progress` is useful
+partial work with an exact continuation. `blocked` includes the actual
+blockers and next step. `completed` means that particular job is finished.
+Do not call the entire investment review complete because one job finished.
+The result and next step remain the host's words; the runtime does not
+write, infer or grade their reasoning.
+
+Legacy `no_change` learning rows and worker-disposition metadata do not
+require a full review merely because they accompany focused work. They
+remain in the canonical input, explicitly marked unprocessed; no learning
+stage or normalized worker-adoption record is fabricated. Actual learning
+artifacts still require full review. Ordinary opportunity-state updates
+and evidence-backed tool assessments retain their existing field checks.
+
+Use the same strict account/session helpers and fresh required reads.
+To reuse `copyScheduleContext`, supply the focused template as its template:
+`copyScheduleContext({...feedback, next_candidate_template: feedback.next_work_template}, currentRunFields)`.
+Set `trigger: "scheduled"` and `intervention: "none"` only for an actual
+unassisted scheduled run. Never relabel a manual intervention for credit.
+
+Optional current `research`, `findings` and opportunity updates can accompany
+the job. Evidence references use `finding:<exact current finding ID>` or
+`stage:portfolio`, `stage:host_work`, `stage:decision`. Do not emit unperformed
+scout, adversarial or learning stages, or dispose of every worker and every
+open question merely to fill the old template. Keep unrelated work in
+durable state. Raw account data remains private.
+
+For single-name thesis work, use `next_work_template.thesis_run` as guidance,
+not as the candidate. Keep the focused template's strict core and add one
+`thesis_update` or `thesis_decision`, its real sources, and a draft-review
+row when reviewing a draft. No full-review stages are needed. A staged or
+accepted candidate is not proof of a persisted thesis outcome. See
+[FOCUSED_THESIS_RUN.md](docs/FOCUSED_THESIS_RUN.md) for the run shape,
+measurements and delivery check.
+
+After filling `host_work` and the current `findings`, call
+`assembleStrictCore(candidate, {accountEvidence, marketSessions, scheduleContext})`
+and then `preflight(candidate, FEEDBACK)` from `host_tools/host_helpers.js`
+before serializing the candidate. preflight checks the candidate against
+FEEDBACK `next_candidate_template.preflight`, the structural rules the Mac
+derives from admission: it rejects malformed host_work evidence, unsupported
+stage references and findings outside the current candidate without changing
+the candidate. Correct a construction error using actual evidence; do not
+substitute a dummy valid reference.
+
+Load `host_tools/preflight.js` before publication. `stageWrite` requires
+FEEDBACK as argument six and calls `preflightV2` on the exact serialized
+candidate before any network callback. Repairs follow `NEXT_RUN.repair`
+and `FEEDBACK.next_work_template.repair`; see
+[REPAIR_RUNS.md](docs/REPAIR_RUNS.md). Unchanged same-name work gets a delta
+report, not another full report.
+
+Write the new `.semantic.json` through the ordinary staging lifecycle and
+read it back once after any outcome. A safety-denied write is terminal;
+neither a new mode nor a later transport is permission to resubmit it.
+The optional legacy preflight reports focused work as unverified, not
+accepted or refused; the Mac is the validator for schema 5.
+
+For a full-review cycle the LLM host owns:
 
 1. **Read `host_input/FEEDBACK.json` first.** It is the runtime's reply to your last commit. If `refused` is non-empty, that input never executed and no receipt exists for it: each entry carries the exact codes, what they mean, what to do instead, and a worked example of a well-formed input. Correct the listed points and commit a **new** file with a unique name. Never rewrite a file that was already accepted. This is the only channel by which you learn that a cycle failed, because you cannot run the runtime or see its output.
 2. Load the current operating set.
@@ -35,6 +151,10 @@ For each cycle the LLM host owns:
 15. At forecast maturity, observe the exact frozen source inside its frozen
     window. Supply the connector call reference, not an observed value or
     grade; the runtime computes the outcome.
+    For structured IBKR quotes, the runtime reads `last.price` and the
+    embedded quote `ts` from that referenced call, keeps capture time and
+    event time separate, and rejects stale quotes whose event time falls
+    outside the frozen window.
 16. Reconcile explicit operator instruction decisions against current saved
     instructions, account orders and trades. Supply observation/call
     references; the runtime derives acceptance modifications, submission and
@@ -168,6 +288,7 @@ Deterministic code is restricted to reproducible validation, arithmetic, freshne
 ## Tool authority
 
 IBKR is authoritative for live account state and primary for market/instrument fields it exposes. GitHub is memory and versioning, not live account truth. Fresh IBKR wins for current account facts.
+For OPT/FOP research candidates, preserve the observed underlying price, strike, expiry/time-to-expiry, right, bid/ask and any broker IV as raw evidence. If IV is missing or invalid, the runtime may derive IV from a valid midpoint and then derive Black-Scholes (equity option) or Black-76 (futures option) Greeks. Do not relabel derived values as broker-supplied values. When broker-specific per-contract margin is unavailable, a defined-risk structure may use its finite maximum loss as the capital reserve; an unbounded structure remains blocked until broker margin evidence is available.
 
 ## Tool response capture
 

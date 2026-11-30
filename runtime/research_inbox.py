@@ -8,6 +8,12 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
+from .event_probabilities import (
+    EVENT_PROBABILITIES_ORIGIN,
+    EVENT_PROBABILITIES_ROLE,
+    EVENT_PROBABILITIES_WORKER_ID,
+)
+from .theses import DRAFT_ROLE as THESIS_DRAFT_ROLE
 from .timestamps import parse_iso_timestamp
 from .worker_health_incidents import safe_error_code, FAILURE_STATUSES
 from .worker_role_contracts import (
@@ -30,6 +36,10 @@ WORKER_STATUSES = frozenset({
     "model_error",
     "configuration_error",
 })
+LEAD_PRIORITIES = frozenset({"primary", "normal"})
+# The Mac event-probability feed (runtime/event_probabilities.py) is the one
+# non-worker origin: only with its own worker id and role.
+INBOX_ORIGINS = frozenset({"worker_attested", EVENT_PROBABILITIES_ORIGIN})
 _SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}")
 _REQUIRED_FIELDS = frozenset({
     "schema_version",
@@ -250,6 +260,7 @@ def _telemetry_validation_errors(value: Mapping[str, Any]) -> list[str]:
     ):
         errors.append("research_inbox_telemetry")
         return errors
+
     request = value.get("request")
     request = request if isinstance(request, Mapping) else {}
     attempts = request.get("attempts")
@@ -275,6 +286,11 @@ def _telemetry_validation_errors(value: Mapping[str, Any]) -> list[str]:
     return errors
 
 
+def lead_priority(value: Any) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text if text in LEAD_PRIORITIES else "normal"
+
+
 def validate_inbox_record(
     value: Any,
     *,
@@ -294,8 +310,20 @@ def validate_inbox_record(
         text = str(value.get(field, "")).strip()
         if not text or _SAFE_ID.fullmatch(text) is None:
             errors.append(f"research_inbox_{field}")
-    if value.get("origin") != "worker_attested":
+    request = value.get("request")
+    role = request.get("role") if isinstance(request, Mapping) else None
+    mac_feed = value.get("origin") == EVENT_PROBABILITIES_ORIGIN
+    if (
+        value.get("origin") not in INBOX_ORIGINS
+        or mac_feed != (role == EVENT_PROBABILITIES_ROLE)
+        or mac_feed != (value.get("worker_id") == EVENT_PROBABILITIES_WORKER_ID)
+    ):
         errors.append("research_inbox_origin")
+    if (
+        "lead_priority" in value
+        and value.get("lead_priority") not in LEAD_PRIORITIES
+    ):
+        errors.append("research_inbox_lead_priority")
     status = value.get("status")
     if status not in WORKER_STATUSES:
         errors.append("research_inbox_status")
@@ -335,7 +363,9 @@ def load_inbox_record(path: Path) -> dict[str, Any]:
             f"research_inbox_invalid:{path.name}:"
             + ",".join(errors)
         )
-    return dict(value)
+    loaded = dict(value)
+    loaded.setdefault("lead_priority", "normal")
+    return loaded
 
 
 def prune_expired_inbox(
@@ -634,6 +664,12 @@ def _load_summary_rows(
                 "error": str(error)[:300],
             })
             continue
+        request = row.get("request")
+        if (isinstance(request, Mapping)
+                and request.get("role") == THESIS_DRAFT_ROLE):
+            # Thesis drafts are journaled and listed by runtime/theses.py;
+            # they are not leads and say nothing about worker health.
+            continue
         observed = parse_iso_timestamp(row.get("observed_at"))
         expires = parse_iso_timestamp(row.get("expires_at"))
         row["future"] = (
@@ -770,6 +806,7 @@ def research_inbox_summary(
         eligible.append({
             "record_id": row.get("record_id"),
             "worker_id": row.get("worker_id"),
+            "lead_priority": lead_priority(row.get("lead_priority")),
             "status": row.get("status"),
             "observed_at": row.get("observed_at"),
             "expires_at": row.get("expires_at"),
@@ -781,6 +818,9 @@ def research_inbox_summary(
             "error": row.get("error"),
             "full_record_path": row.get("_path"),
         })
+    eligible.sort(
+        key=lambda row: 0 if row.get("lead_priority") == "primary" else 1
+    )
     bounded_limit = max(0, limit)
     health = _worker_health(rows)
     alerts = _worker_alerts(health, limit=40)

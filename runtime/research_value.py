@@ -11,6 +11,7 @@ from .accepted_inputs import input_fingerprint
 from .input_artifacts import load_input_data
 from .audit_store import AuditJournal
 from .calibration_dataset import empirical_calibration_summary
+from .compact_stage_status import compact_stage_count
 from .integrity import order_chain
 from .schema_versions import STRUCTURED_FULL_CYCLE_VERSIONS
 
@@ -45,8 +46,22 @@ def _ordered_records(
     ]
 
 
+def _stage_exists(
+    records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
+    stage_id: str,
+) -> bool:
+    record_id = f"cycle-stage:{cycle_id}:{stage_id}"
+    return any(
+        record.get("record_id") == record_id
+        and record.get("record_type") == "cycle_stage"
+        for record in records
+    )
+
+
 def _current_evidence_anchors(
     data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     cycle_id = _text(data.get("cycle_id"))
     anchors = {
@@ -55,7 +70,16 @@ def _current_evidence_anchors(
         if isinstance(row, Mapping)
         and (stage_id := _text(row.get("stage_id")))
     }
-    decision_anchor = f"cycle-stage:{cycle_id}:decision"
+    # A blocked cycle can end before its decision stage ever runs, so
+    # "cycle-stage:<cycle>:decision" is never persisted (#416). Fall back to
+    # the cycle receipt, which is always persisted before this is computed
+    # (see run_host_cycle.run_one), rather than anchoring to a record that
+    # does not exist.
+    decision_anchor = (
+        f"cycle-stage:{cycle_id}:decision"
+        if _stage_exists(records, cycle_id, "decision")
+        else f"cycle-receipt:{cycle_id}"
+    )
     anchors.update({
         f"finding:{finding_id}": decision_anchor
         for row in data.get("findings") or ()
@@ -99,7 +123,7 @@ def validate_adversarial_disputes(
         return ["adversarial_disputes_must_be_a_list"]
     if len(disputes) > MAX_DISPUTES_PER_CYCLE:
         return ["adversarial_disputes_too_many"]
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     known_opportunities = _known_opportunities(data, records)
     existing = {
         _text(row["payload"].get("dispute_id"))
@@ -232,8 +256,9 @@ def validate_adversarial_disputes(
 def _dispute_payload(
     row: Mapping[str, Any],
     data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     evidence = [_text(ref) for ref in row.get("evidence") or ()]
     return {
         "schema_version": 1,
@@ -283,12 +308,14 @@ def persist_adversarial_disputes(
         if prior is None:
             new_rows.append(row)
             continue
-        payload = _dispute_payload(row, data)
+        payload = _dispute_payload(row, data, records)
         caused_by = [
             f"cycle-receipt:{cycle_id}",
-            f"cycle-stage:{cycle_id}:adversarial",
-            f"cycle-stage:{cycle_id}:governance_review",
-            f"cycle-stage:{cycle_id}:decision",
+            *(
+                f"cycle-stage:{cycle_id}:{stage_id}"
+                for stage_id in ("adversarial", "governance_review", "decision")
+                if _stage_exists(records, cycle_id, stage_id)
+            ),
             *payload["evidence_record_ids"],
         ]
         if (
@@ -308,8 +335,10 @@ def persist_adversarial_disputes(
             and _text(record["payload"].get("cycle_id")) == cycle_id
         )
     ]
-    errors = validate_adversarial_disputes(
-        new_rows, data=data, records=validation_records)
+    from .admission_policy import integrity_only
+
+    errors = integrity_only(validate_adversarial_disputes(
+        new_rows, data=data, records=validation_records))
     if errors:
         raise ValueError(
             "adversarial_dispute_reconciliation_failed:"
@@ -319,12 +348,14 @@ def persist_adversarial_disputes(
     for row in new_rows:
         dispute_id = _text(row.get("dispute_id"))
         record_id = f"adversarial-dispute:{dispute_id}"
-        payload = _dispute_payload(row, data)
+        payload = _dispute_payload(row, data, records)
         caused_by = [
             f"cycle-receipt:{cycle_id}",
-            f"cycle-stage:{cycle_id}:adversarial",
-            f"cycle-stage:{cycle_id}:governance_review",
-            f"cycle-stage:{cycle_id}:decision",
+            *(
+                f"cycle-stage:{cycle_id}:{stage_id}"
+                for stage_id in ("adversarial", "governance_review", "decision")
+                if _stage_exists(records, cycle_id, stage_id)
+            ),
             *payload["evidence_record_ids"],
         ]
         caused_by = list(dict.fromkeys(caused_by))
@@ -556,6 +587,14 @@ def research_value_census(
                 "completed_stages": sum(
                     row["payload"].get("agent_id") == "portfolio_fit"
                     for row in _ordered_records(records, "cycle_stage")
+                ),
+                # Protocol v2 slice 3: of those, stages that carry only the
+                # host's compact status line (no observations, evidence
+                # status or next actions to read).
+                "compact_status_only": compact_stage_count(
+                    row["payload"].get("output")
+                    for row in _ordered_records(records, "cycle_stage")
+                    if row["payload"].get("agent_id") == "portfolio_fit"
                 ),
                 "status": "stage_completion_only",
             },

@@ -34,7 +34,8 @@ import math
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -97,6 +98,7 @@ class Measurement:
     candidate_exit: int
     usable: bool
     reason: str
+    duration_s: float | None = None
 
     @property
     def improvement(self) -> float | None:
@@ -112,6 +114,7 @@ class MeasurementSuite:
     proposal_digest: str
     measurements: tuple[Measurement, ...]
     at: str
+    cost_metrics: Mapping[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -123,9 +126,11 @@ class MeasurementSuite:
                     "protected": m.protected, "baseline_value": m.baseline_value,
                     "candidate_value": m.candidate_value, "usable": m.usable,
                     "reason": m.reason, "improvement": m.improvement,
+                    "duration_s": m.duration_s,
                 }
                 for m in self.measurements
             ],
+            "cost_metrics": dict(self.cost_metrics),
         }
 
 
@@ -165,15 +170,20 @@ def _read_number(text: str) -> float | None:
     return None
 
 
-def _run_task(task: Task, tree: Path, timeout_s: int) -> tuple[float | None, int]:
+def _run_task(
+    task: Task, tree: Path, timeout_s: int
+) -> tuple[float | None, int, float]:
+    started = time.perf_counter()
     try:
-        result = subprocess.run(list(task.command), cwd=str(tree), capture_output=True,
-                                text=True, timeout=timeout_s)
+        result = subprocess.run(
+            list(task.command), cwd=str(tree), capture_output=True,
+            text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        return None, 124
+        return None, 124, max(0.0, time.perf_counter() - started)
+    elapsed = max(0.0, time.perf_counter() - started)
     if result.returncode != 0:
-        return None, result.returncode
-    return _read_number(result.stdout), result.returncode
+        return None, result.returncode, elapsed
+    return _read_number(result.stdout), result.returncode, elapsed
 
 
 def measure_candidate(
@@ -217,27 +227,62 @@ def measure_candidate(
             raise SandboxError(f"patch_did_not_apply:{applied.stderr.strip()[:200]}")
 
         measurements: list[Measurement] = []
+        baseline_seconds = 0.0
+        candidate_seconds = 0.0
         for task in tasks:
-            base_value, base_exit = _run_task(task, baseline_tree, timeout_s)
-            cand_value, cand_exit = _run_task(task, candidate_tree, timeout_s)
+            base_value, base_exit, base_elapsed = _run_task(
+                task, baseline_tree, timeout_s)
+            cand_value, cand_exit, cand_elapsed = _run_task(
+                task, candidate_tree, timeout_s)
+            baseline_seconds += base_elapsed
+            candidate_seconds += cand_elapsed
+            elapsed_pair = base_elapsed + cand_elapsed
             if base_value is None or cand_value is None:
                 reason = "task_produced_no_number"
                 if base_exit != 0 or cand_exit != 0:
                     reason = f"task_failed:baseline_exit={base_exit}:candidate_exit={cand_exit}"
                 measurements.append(Measurement(
                     task.task_id, task.domain, task.direction, task.protected,
-                    base_value, cand_value, base_exit, cand_exit, False, reason))
+                    base_value, cand_value, base_exit, cand_exit, False,
+                    reason, elapsed_pair))
                 continue
             measurements.append(Measurement(
                 task.task_id, task.domain, task.direction, task.protected,
-                base_value, cand_value, base_exit, cand_exit, True, "measured"))
+                base_value, cand_value, base_exit, cand_exit, True,
+                "measured", elapsed_pair))
         return MeasurementSuite(
             proposal_digest=proposal_digest(proposal),
             measurements=tuple(measurements),
             at=datetime.now(timezone.utc).isoformat(),
+            cost_metrics={
+                "runtime_baseline_seconds": baseline_seconds,
+                "runtime_candidate_seconds": candidate_seconds,
+                "runtime_delta_seconds": candidate_seconds - baseline_seconds,
+            },
         )
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
+
+
+def measured_cost_summary(suite: MeasurementSuite) -> dict[str, Any]:
+    """Return measured execution-cost proxies, or explicit unknowns."""
+    metrics = dict(getattr(suite, "cost_metrics", {}) or {})
+    required = (
+        "runtime_baseline_seconds",
+        "runtime_candidate_seconds",
+        "runtime_delta_seconds",
+    )
+    if not all(name in metrics for name in required):
+        return {
+            "status": "unknown",
+            "reason": "runtime_cost_not_measured",
+            "metrics": {},
+        }
+    return {
+        "status": "measured",
+        "reason": "paired_runtime_seconds",
+        "metrics": {name: float(metrics[name]) for name in required},
+    }
 
 
 def domain_delta(suite: MeasurementSuite, domain: str, *,

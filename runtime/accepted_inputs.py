@@ -6,7 +6,7 @@ import json
 from typing import Any, Mapping, Sequence
 
 from .cycle_receipt import validate_audit_receipt_record
-from .input_artifacts import normalize_input_for_identity
+from .input_artifacts import memoized_input_identity, normalize_input_for_identity
 
 
 FEEDBACK_RECEIPT_STATUSES = frozenset({"completed", "blocked"})
@@ -14,6 +14,10 @@ FEEDBACK_RECEIPT_STATUSES = frozenset({"completed", "blocked"})
 
 def canonical_input_sha256(data: Mapping[str, Any]) -> str:
     """Full content identity for one parsed host input."""
+    return memoized_input_identity(data, _canonical_input_sha256)
+
+
+def _canonical_input_sha256(data: Mapping[str, Any]) -> str:
     normalized = normalize_input_for_identity(data)
     return hashlib.sha256(
         json.dumps(

@@ -16,6 +16,7 @@ from .accepted_inputs import finalized_cycle_ids
 from .audit_store import AuditJournal
 from .cycle_receipt import validate_audit_receipt_record
 from .engine import canonical_json
+from .git_path_history import GitPathHistory, run_log_command
 from .input_artifacts import load_input_data
 from .json_fragments import extract_top_level_field
 from .timestamps import parse_iso_timestamp
@@ -34,8 +35,16 @@ TRIGGERS = frozenset({"scheduled", "manual", "recovery"})
 INTERVENTIONS = frozenset({"none", "operator", "automation"})
 SUCCESS_STATUSES = frozenset({
     "autonomous_success",
+    # Legacy publication status written before run IDs became optional.
     "scheduled_unverified_run_id",
 })
+# Slot statuses that claim a served slot. The gate projection keeps them
+# only for a promoted-complete receipt (see _gate_rows).
+RECEIPT_CREDITED_STATUSES = SUCCESS_STATUSES | {
+    "autonomous_late",
+    "manual_success",
+}
+RECEIPT_NOT_COMPLETE_STATUS = "receipt_not_complete"
 CYCLE_ID_TIMESTAMP_PATTERN = re.compile(
     r"^cycle-(?P<timestamp>\d{8}T\d{6}Z)-.+$"
 )
@@ -60,6 +69,13 @@ GATE_CHANGE_TAXONOMY = {
 }
 # Presentation bound only. It never limits how many resets may be recorded.
 RECENT_RESET_RECORD_LIMIT = 10
+# prompts/host-task.md STRICT-CORE HELPERS (prior_run_outcome): words that say the previous run's
+# file never reached the repository. ``landed`` says it did.
+PRIOR_RUN_FAILURE_WORDS = frozenset({
+    "write_blocked", "read_failed", "code_error",
+})
+PRIOR_RUN_DISAGREEMENTS_SHOWN = 5
+PRIOR_RUN_CLAIM_MAX_CHARS = 80
 
 
 def _parse(value: Any) -> datetime | None:
@@ -411,29 +427,70 @@ def _event_id(
     return f"schedule:{event_type}:{digest}"
 
 
-def _git_metadata(root: Path, path: Path) -> dict[str, Any] | None:
-    result = subprocess.run(
-        [
-            "git",
-            "log",
-            "-1",
-            "--format=%H%x00%ae%x00%cI%x00%s",
-            "--",
-            str(path.relative_to(root)),
-        ],
-        cwd=root,
-        text=True,
-        capture_output=True,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
+def _log_metadata(returncode: int, stdout: str) -> dict[str, Any] | None:
+    if returncode != 0 or not stdout.strip():
         return None
-    sha, email, committed_at, subject = result.stdout.strip().split("\0", 3)
+    sha, email, committed_at, subject = stdout.strip().split("\0", 3)
     return {
         "commit_sha": sha,
         "committer_email": email,
         "committed_at": committed_at,
         "subject": subject,
     }
+
+
+def _staged_source(root: Path, path: Path) -> str:
+    staged = root / "host_staging" / f"{path.stem}.semantic.json"
+    return str(staged.relative_to(root))
+
+
+def _git_metadata(root: Path, path: Path) -> dict[str, Any] | None:
+    result = run_log_command(root, str(path.relative_to(root)), added=False)
+    return _log_metadata(result.returncode, result.stdout)
+
+
+def _git_staging_metadata(root: Path, path: Path) -> dict[str, Any] | None:
+    """The host's own commit that ADDED host_staging/<stem>.semantic.json.
+
+    Gate timing must measure when the host published, not when the Mac's
+    intake promoted it: on 2026-10-14 the Mac was offline 16:10-20:36Z and
+    on-time host commits (17:09Z, 20:24Z) were scored autonomous_late.
+    """
+    result = run_log_command(root, _staged_source(root, path), added=True)
+    return _log_metadata(result.returncode, result.stdout)
+
+
+class _BatchedGitReaders:
+    """_git_metadata and _git_staging_metadata from one history read.
+
+    Same answers as the per-file subprocesses (GitPathHistory runs the
+    original command for anything it cannot replay exactly), loaded on the
+    first question so a pass that asks nothing runs no git.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._history: GitPathHistory | None = None
+        self._loaded = False
+
+    def _ask(self, root: Path, relative: str, *, added: bool) -> dict[str, Any] | None:
+        if not self._loaded:
+            self._loaded = True
+            wanted = []
+            for path in sorted((self.root / "host_input").glob("*.json")):
+                wanted.append(str(path.relative_to(self.root)))
+                wanted.append(_staged_source(self.root, path))
+            self._history = GitPathHistory.load(self.root, wanted)
+        if self._history is None or root != self.root:
+            result = run_log_command(root, relative, added=added)
+            return _log_metadata(result.returncode, result.stdout)
+        return _log_metadata(*self._history.log_result(relative, added=added))
+
+    def metadata(self, root: Path, path: Path) -> dict[str, Any] | None:
+        return self._ask(root, str(path.relative_to(root)), added=False)
+
+    def staging_metadata(self, root: Path, path: Path) -> dict[str, Any] | None:
+        return self._ask(root, _staged_source(root, path), added=True)
 
 
 def _configuration_identity(root: Path) -> dict[str, Any]:
@@ -463,8 +520,12 @@ def _configuration_identity(root: Path) -> dict[str, Any]:
             if result.returncode == 0
             else ""
         )
-    module_root = Path(__file__).resolve().parents[1]
-    prompt = module_root / "prompts" / "host-standing-schedule.md"
+    # Hash the profile checkout being validated, not the Python source
+    # checkout on PYTHONPATH. The Mac executor deliberately runs the shared
+    # runtime code against its own dedicated clone; using __file__ here made
+    # schedule-pin checks compare the executor's commit with the developer
+    # tree's prompt.
+    prompt = root / "prompts" / "host-standing-schedule.md"
     prompt_hash = (
         hashlib.sha256(prompt.read_bytes()).hexdigest()
         if prompt.is_file()
@@ -501,10 +562,14 @@ def _candidate_rows(
     *,
     metadata_reader: Callable[[Path, Path], Mapping[str, Any] | None],
     contract: Mapping[str, Any] | None = None,
+    staging_reader: Callable[[Path, Path], Mapping[str, Any] | None]
+    | None = None,
 ) -> list[dict[str, Any]]:
+    staging_reader = staging_reader or _git_staging_metadata
     rows = []
+    from .work_order import NEXT_RUN_FILENAME
     for path in sorted((root / "host_input").glob("*.json")):
-        if path.name == "FEEDBACK.json" or path.name.startswith("."):
+        if path.name in ("FEEDBACK.json", NEXT_RUN_FILENAME) or path.name.startswith("."):
             continue
         try:
             data = load_input_data(path, profile_root=root)
@@ -520,7 +585,10 @@ def _candidate_rows(
                 context,
                 contract=contract,
             )),
-            "metadata": dict(metadata_reader(root, path) or {}),
+            "metadata": _with_staged_commit(
+                metadata_reader(root, path),
+                staging_reader(root, path),
+            ),
         })
     rejected_ledger = (
         root / "host_staging" / "rejected" / "REJECTIONS.jsonl"
@@ -571,6 +639,18 @@ def _candidate_rows(
     return rows
 
 
+def _with_staged_commit(
+    promotion: Mapping[str, Any] | None,
+    staged: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    metadata = dict(promotion or {})
+    if isinstance(staged, Mapping) and staged.get("committed_at"):
+        metadata["promotion_committed_at"] = metadata.get("committed_at")
+        metadata["committed_at"] = staged["committed_at"]
+        metadata["staged_commit_sha"] = staged.get("commit_sha")
+    return metadata
+
+
 def _archived_rejection_context(
     root: Path,
     event: Mapping[str, Any],
@@ -581,7 +661,7 @@ def _archived_rejection_context(
     path = root / "host_staging" / "rejected" / archive
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         cycle_id = extract_top_level_field(path, "cycle_id")
         context = extract_top_level_field(path, "schedule_context")
         if (
@@ -661,6 +741,8 @@ def _slot_status(
         matching[-1],
     )
     for candidate in reversed(matching):
+        if candidate.get("rejection"):
+            continue
         cycle_id = str(candidate.get("cycle_id", ""))
         types = records_by_cycle.get(cycle_id, set())
         if {"cycle_receipt", "cycle_finalization"} <= types:
@@ -703,9 +785,10 @@ def _slot_status(
             or context.get("intervention") != "none"
         ):
             status = "manual_success"
-        elif not context.get("platform_run_id"):
-            status = "scheduled_unverified_run_id"
         else:
+            # platform_run_id is optional: ChatGPT exposes none, and the
+            # operator accepts host-claimed scheduled runs bounded by the
+            # slot's commit-timing window (2026-09-26 decision).
             committed = _parse(committed_at)
             if committed is None:
                 status = "claimed_scheduled_unverified"
@@ -752,11 +835,21 @@ def _gate_receipt_facts(
             reasons.append("finalization_missing_or_invalid")
         if payload.get("evidence_completeness") == "partial":
             reasons.append("partial_receipt_excluded")
-        if payload.get("status") != "completed":
+        # A focused run that parks its work item as blocked (the stopping
+        # rule) completed its job; only full cycles must end "completed".
+        parked_focused_work = (
+            payload.get("mode") == "production-host-work-session"
+            and payload.get("status") == "blocked"
+        )
+        if payload.get("status") != "completed" and not parked_focused_work:
             reasons.append(
                 f"receipt_status:{payload.get('status')}"
             )
+        # Operator decision 2026-10-24: a complete, finalized, on-time
+        # focused-work cycle from fresh account evidence counts toward the
+        # reliability Gates. full_cycle stays visible for reporting.
         facts[cycle_id] = {
+            "full_cycle": payload.get("mode") != "production-host-work-session",
             "complete": not reasons,
             "reasons": reasons,
         }
@@ -878,7 +971,6 @@ def _gate_rows(
                 "scheduled_claim": (
                     context.get("trigger") == "scheduled"
                     and context.get("intervention") == "none"
-                    and bool(context.get("platform_run_id"))
                     and not payload.get("schedule_errors")
                 ),
                 "schedule_errors": list(
@@ -938,7 +1030,16 @@ def _gate_rows(
             receipt is not None and receipt["complete"]
         )
         scheduled_claim = detail.get("scheduled_claim") is True
-        rows.append({
+        if promoted_complete and status != "autonomous_success":
+            reasons.append(f"gate_a_publication_not_qualified:{status}")
+        recorded_status = status
+        # _slot_status credits these once a receipt and a finalization record
+        # exist, without reading the receipt, so the immutable publication
+        # can say success for a blocked, partial or invalid cycle. Project
+        # the credit onto the receipt facts; the event keeps its label.
+        if status in RECEIPT_CREDITED_STATUSES and not promoted_complete:
+            status = RECEIPT_NOT_COMPLETE_STATUS
+        row = {
             "slot": slot_text,
             "cycle_id": cycle_id or None,
             "status": status,
@@ -946,9 +1047,13 @@ def _gate_rows(
             "promoted_complete": promoted_complete,
             "gate_a_qualifies": (
                 promoted_complete and scheduled_claim
+                and status == "autonomous_success"
             ),
             "reasons": sorted(set(reasons)),
-        })
+        }
+        if status != recorded_status:
+            row["recorded_status"] = recorded_status
+        rows.append(row)
     return rows
 
 
@@ -956,8 +1061,9 @@ def _unavailable_gate_summary(reason: str) -> dict[str, Any]:
     return {
         "provenance": "host_claimed",
         "provenance_reason": (
-            "Trigger and intervention are host-supplied. This summary does "
-            "not independently prove autonomous execution."
+            "Trigger and intervention are host-supplied. Gate A accepts a "
+            "scheduled, intervention-free claim when the GitHub commit lands "
+            "inside the slot grace window; no platform run ID is required."
         ),
         "activation_at": None,
         "evaluated_through": None,
@@ -1218,6 +1324,110 @@ def _has_schedule_evidence_before_activation(
     return False
 
 
+def _ledger_outcome(row: Mapping[str, Any] | None) -> str | None:
+    """accepted, refused, missing or incident for one gate row; None when
+    the ledger has no outcome for the slot (before activation or
+    unaccounted)."""
+    if row is None or not row.get("accounted"):
+        return None
+    # A published file was accepted even when its receipt is not complete.
+    status = str(row.get("recorded_status") or row.get("status", ""))
+    if status in SUCCESS_STATUSES:
+        return "accepted"
+    if status in {"refused", "missing"}:
+        return status
+    return "incident"
+
+
+def _claimed_landed(claim: Any) -> bool | None:
+    word = claim.strip() if isinstance(claim, str) else ""
+    if word == "landed":
+        return True
+    if word.split(":", 1)[0] in PRIOR_RUN_FAILURE_WORDS:
+        return False
+    return None
+
+
+def _prior_run_claim(
+    root: Path, cycle_id: str, receipt: Mapping[str, Any],
+) -> Any:
+    host = receipt.get("host")
+    name = str(host.get("input") or "") if isinstance(host, Mapping) else ""
+    name = name or f"{cycle_id}.json"
+    if Path(name).name != name:
+        return None
+    try:
+        data = load_input_data(root / "host_input" / name, profile_root=root)
+    except (OSError, ValueError):
+        return None
+    context = data.get("schedule_context") if isinstance(data, Mapping) else None
+    return (context.get("prior_run_outcome")
+            if isinstance(context, Mapping) else None)
+
+
+def _prior_run_reports(
+    root: Path,
+    contract: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Read-side check of host-task.md prior_run_outcome (STRICT-CORE HELPERS). Each accepted
+    cycle's schedule_context.prior_run_outcome is compared with the ledger
+    outcome of the slot before its own: ``landed`` agrees with a slot that
+    has a file (accepted, refused or incident), a failure word with a
+    missing one. A claim outside that vocabulary, or a slot the ledger has
+    no outcome for, is unknown. Nothing is persisted."""
+    receipts: dict[str, Mapping[str, Any]] = {}
+    for record in records:
+        payload = record.get("payload")
+        if (record.get("record_type") == "cycle_receipt"
+                and isinstance(payload, Mapping)):
+            cycle_id = str(payload.get("cycle_id", "")).strip()
+            if cycle_id:
+                receipts[cycle_id] = payload
+    by_slot = {str(row["slot"]): row for row in rows}
+    cadence = timedelta(minutes=int(contract["cadence_minutes"]))
+    counts = {"agree": 0, "disagree": 0, "unknown": 0}
+    landed_on_missing = 0
+    disagreements: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        cycle_id = str(row.get("cycle_id") or "")
+        receipt = receipts.get(cycle_id)
+        slot = _parse(row.get("slot"))
+        if receipt is None or slot is None or cycle_id in seen:
+            continue
+        seen.add(cycle_id)
+        claim = _prior_run_claim(root, cycle_id, receipt)
+        claimed = _claimed_landed(claim)
+        ledger = _ledger_outcome(by_slot.get((slot - cadence).isoformat()))
+        if claimed is None or ledger is None:
+            counts["unknown"] += 1
+        elif claimed == (ledger != "missing"):
+            counts["agree"] += 1
+        else:
+            counts["disagree"] += 1
+            landed_on_missing += int(claimed)
+            disagreements.append({
+                "cycle_id": cycle_id,
+                "claimed": str(claim).strip()[:PRIOR_RUN_CLAIM_MAX_CHARS],
+                "ledger": ledger,
+            })
+    return {
+        "scope": "accepted_cycles_since_activation",
+        **counts,
+        "landed_on_missing_slot": landed_on_missing,
+        "recent_disagreements": disagreements[-PRIOR_RUN_DISAGREEMENTS_SHOWN:],
+        "disagreements_not_shown": max(
+            0, len(disagreements) - PRIOR_RUN_DISAGREEMENTS_SHOWN),
+        "rule": (
+            "Claim vs the prior slot: landed needs a file there (accepted, "
+            "refused, incident); a failure word needs none (missing). A "
+            "404 read-back is not landed."
+        ),
+    }
+
+
 def reliability_gate_summary(
     profile_root: Path | str,
     *,
@@ -1329,8 +1539,9 @@ def reliability_gate_summary(
     return {
         "provenance": "host_claimed",
         "provenance_reason": (
-            "Trigger and intervention are host-supplied. This summary does "
-            "not independently prove autonomous execution."
+            "Trigger and intervention are host-supplied. Gate A accepts a "
+            "scheduled, intervention-free claim when the GitHub commit lands "
+            "inside the slot grace window; no platform run ID is required."
         ),
         "activation_at": activation.isoformat(),
         "evaluated_through": evaluated_through.isoformat(),
@@ -1350,10 +1561,22 @@ def reliability_gate_summary(
             "promoted_complete": sum(
                 bool(row["promoted_complete"]) for row in rows
             ),
+            # Opened = promoted_complete + refused + opened_not_complete
+            # unless a slot is double counted (refused yet promoted).
+            "opened_not_complete": sum(
+                bool(
+                    row["accounted"] and row["cycle_id"]
+                    and not row["promoted_complete"]
+                    and row["status"] != "refused"
+                )
+                for row in rows
+            ),
             "refused": statuses.get("refused", 0),
             "missing": statuses.get("missing", 0),
             "statuses": dict(sorted(statuses.items())),
         },
+        "prior_run_reports": _prior_run_reports(
+            root, contract, rows, records),
         "gate_a": gate_a,
         "gate_b": gate_b,
     }
@@ -1366,6 +1589,9 @@ def run_watchdog(
     metadata_reader: Callable[
         [Path, Path], Mapping[str, Any] | None
     ] = _git_metadata,
+    staging_reader: Callable[
+        [Path, Path], Mapping[str, Any] | None
+    ] | None = None,
     max_slots: int = DEFAULT_MAX_SLOTS_PER_RUN,
     workflow_version: int | None = WATCHDOG_WORKFLOW_VERSION,
     configuration_reader: Callable[
@@ -1415,10 +1641,27 @@ def run_watchdog(
     )
     from .integrity import load_journal_records
 
+    # Test readers fake promotion metadata; keep the real git lookup only
+    # for the real git reader so injected timing stays authoritative.
+    staging_reader = staging_reader or (
+        _git_staging_metadata
+        if metadata_reader is _git_metadata
+        else (lambda _root, _path: None)
+    )
+    if (
+        metadata_reader is _git_metadata
+        or staging_reader is _git_staging_metadata
+    ):
+        batched = _BatchedGitReaders(root)
+        if metadata_reader is _git_metadata:
+            metadata_reader = batched.metadata
+        if staging_reader is _git_staging_metadata:
+            staging_reader = batched.staging_metadata
     candidates = _candidate_rows(
         root,
         metadata_reader=metadata_reader,
         contract=contract,
+        staging_reader=staging_reader,
     )
     records = load_journal_records(root / "audit")
     by_cycle = _audit_by_cycle(records)
@@ -1510,11 +1753,6 @@ def run_watchdog(
                             "path": candidate_path,
                             "content_sha256": content_digest,
                             "observed_at": current.isoformat(),
-                            **(
-                                {"status": status}
-                                if status == "scheduled_unverified_run_id"
-                                else {}
-                            ),
                         },
                     )
             opened = [

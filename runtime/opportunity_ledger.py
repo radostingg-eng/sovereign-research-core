@@ -15,8 +15,14 @@ from .accepted_inputs import input_fingerprint
 from .input_artifacts import load_input_data
 from .audit_store import AuditJournal
 from .engine import canonical_json, sha256_text
+from .held_quantities import redaction_equal
 from .integrity import order_chain
-from .schema_versions import STRUCTURED_FULL_CYCLE_VERSIONS
+from .reopen_link_cutover import (
+    canonical_reopen_link,
+    earlier_opportunity_events,
+    reopen_links_apply,
+)
+from .schema_versions import STRUCTURED_HOST_INPUT_VERSIONS
 from .timestamps import effective_as_of, parse_iso_timestamp
 
 OPPORTUNITY_STATES = (
@@ -89,6 +95,25 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+_GUIDANCE_TEXT_EXCERPT_CHARS = 240
+
+
+def _guidance_text_excerpt(value: Any) -> str:
+    """Bound a free-text field for embedding into a refusal code's detail.
+
+    Refusal codes for one candidate are comma-joined machine strings;
+    embedding an entire up-to-``MAX_TEXT_CHARS`` field verbatim would bloat
+    that string, and a literal ``|`` in the host's own prose would corrupt
+    the ``|``-delimited guidance suffix these codes use. This is guidance
+    display only (see ``host_feedback.explain``), never parsed back into a
+    value, so stripping/truncating loses nothing the validator itself uses.
+    """
+    text = _text(value).replace("|", "/").replace("\n", " ")
+    if len(text) > _GUIDANCE_TEXT_EXCERPT_CHARS:
+        text = text[:_GUIDANCE_TEXT_EXCERPT_CHARS - 1] + "\u2026"
+    return text
+
+
 def _fold(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
@@ -136,8 +161,21 @@ def _record_id(event_id: str) -> str:
     return f"opportunity-event:{event_id}"
 
 
+def _decision_stage_persisted(
+    records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
+) -> bool:
+    decision_record_id = f"cycle-stage:{cycle_id}:decision"
+    return any(
+        record.get("record_id") == decision_record_id
+        and record.get("record_type") == "cycle_stage"
+        for record in records
+    )
+
+
 def _current_evidence_anchors(
     data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     cycle_id = _text(data.get("cycle_id"))
     anchors = {
@@ -146,10 +184,20 @@ def _current_evidence_anchors(
         if isinstance(row, Mapping)
         and (stage_id := _text(row.get("stage_id")))
     }
-    decision_anchor = f"cycle-stage:{cycle_id}:decision"
+    # A blocked cycle can end before its decision stage ever runs, so
+    # "cycle-stage:<cycle>:decision" is never persisted (#416). Anchoring
+    # findings to it anyway leaves a caused_by reference to a record that
+    # does not exist, and cycle_finalization's descendant-cause check
+    # refuses the receipt. Fall back to the cycle receipt, which is always
+    # persisted before this anchor is computed (see run_host_cycle.run_one).
+    finding_anchor = (
+        f"cycle-stage:{cycle_id}:decision"
+        if _decision_stage_persisted(records, cycle_id)
+        else f"cycle-receipt:{cycle_id}"
+    )
     anchors.update(
         {
-            f"finding:{finding_id}": decision_anchor
+            f"finding:{finding_id}": finding_anchor
             for row in data.get("findings") or ()
             if isinstance(row, Mapping)
             and (finding_id := _text(row.get("id")))
@@ -287,8 +335,9 @@ def _validate_evidence(
                 f"{prefix}:{index}:duplicate_ref:{ref}"
             )
         elif ref not in anchors:
+            available = ";".join(sorted(anchors)) if anchors else "none"
             errors.append(
-                f"{prefix}:{index}:dangling_ref:{ref}"
+                f"{prefix}:{index}:dangling_ref:{ref}:available={available}"
             )
         seen.add(ref)
     return errors
@@ -417,10 +466,16 @@ def _validate_stable_rows(
             )
             continue
         for field in stable_fields:
-            if _fold(_text(row.get(field))) != _fold(_text(prior.get(field))):
+            supplied = _fold(_text(row.get(field)))
+            stored = _fold(_text(prior.get(field)))
+            # The host copies stored text from the redacted FEEDBACK: equal
+            # but for a redaction placeholder is unchanged (#416).
+            if supplied != stored and not redaction_equal(supplied, stored):
                 errors.append(
                     "opportunity_research_state_invalid:"
                     f"{index}:{section}:changed:{item_id}:{field}"
+                    f"|expected={_guidance_text_excerpt(prior.get(field))}"
+                    f"|supplied={_guidance_text_excerpt(row.get(field))}"
                 )
         if (
             _text(prior.get("status")).lower() == closed_status
@@ -704,8 +759,14 @@ def _validate_revisit(
     if not prior_trigger_active and not (
         retargeted and current_trigger_active
     ):
+        active_trigger_ids = sorted(
+            row_id for row_id, row in previous_triggers.items()
+            if _text(row.get("status")).lower() == "active"
+        )
+        available = ";".join(active_trigger_ids) if active_trigger_ids else "none"
         errors.append(
-            f"opportunity_revisit_invalid:{index}:trigger_unknown"
+            f"opportunity_revisit_invalid:{index}:trigger_unknown:"
+            f"available={available}"
         )
 
     def status_changed(
@@ -916,8 +977,16 @@ def _validate_agenda_opportunity_links(
                     f"{index}:agenda_mismatch:{opportunity_id}"
                 )
             linked_updates = updates_by_id.get(opportunity_id, [])
+            # A real state transition is itself the append-only event this
+            # rule exists for; only a no-change update needs a revisit.
             if not any(
                 isinstance(row.get("revisit"), Mapping)
+                or (
+                    _text(row.get("from_state"))
+                    and _text(row.get("to_state"))
+                    and _text(row.get("from_state"))
+                    != _text(row.get("to_state"))
+                )
                 for row in linked_updates
             ):
                 errors.append(
@@ -957,13 +1026,13 @@ def validate_opportunity_updates(
     if updates is None:
         return []
     if data.get("host_input_schema_version") not in (
-            STRUCTURED_FULL_CYCLE_VERSIONS):
+            STRUCTURED_HOST_INPUT_VERSIONS):
         return ["opportunity_updates_require_schema_v3"]
     if not isinstance(updates, list):
         return ["opportunity_updates_must_be_a_list"]
 
     cycle_id = _text(data.get("cycle_id"))
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     current, exact_identities = _current_state(
         records, exclude_cycle_id=cycle_id,
     )
@@ -974,6 +1043,11 @@ def validate_opportunity_updates(
     existing_record_ids = {
         _text(record.get("record_id")) for record in records
     }
+    reopen_links = reopen_links_apply(data)
+    earlier_events = (
+        earlier_opportunity_events(records, exclude_cycle_id=cycle_id)
+        if reopen_links else {}
+    )
     seen_event_ids: set[str] = set()
     errors: list[str] = []
 
@@ -1065,8 +1139,22 @@ def validate_opportunity_updates(
                 fingerprint
                 and fingerprint != previous.get("identity_fingerprint")
             ):
+                previous_identity = previous.get("identity")
+                mismatched_fields = sorted(
+                    field for field in IDENTITY_FIELDS
+                    if isinstance(previous_identity, Mapping)
+                    and identity is not None
+                    and identity.get(field) != previous_identity.get(field)
+                ) if isinstance(previous_identity, Mapping) else []
+                detail_suffix = "|".join(
+                    f"{field}:expected="
+                    f"{_guidance_text_excerpt(previous_identity.get(field))}:"
+                    f"supplied={_guidance_text_excerpt(identity.get(field))}"
+                    for field in mismatched_fields
+                )
                 errors.append(
                     f"opportunity_identity_changed:{index}:{opportunity_id}"
+                    + (f"|{detail_suffix}" if detail_suffix else "")
                 )
             if (
                 to_state in OPPORTUNITY_STATES
@@ -1084,14 +1172,28 @@ def validate_opportunity_updates(
         reopen = _text(row.get("reopens_event_id"))
         previous_state = _text(previous.get("to_state")) if previous else ""
         if previous_state in TERMINAL_STATES and to_state == "new":
+            if reopen_links:
+                reopen = canonical_reopen_link(reopen) or ""
             if reopen != _text(previous.get("record_id")):
                 errors.append(
                     f"opportunity_reopen_invalid:{index}:{opportunity_id}"
                 )
-        elif reopen:
+        elif reopen and not reopen_links:
             errors.append(
                 f"opportunity_reopen_invalid:{index}:{opportunity_id}"
             )
+        elif reopen:
+            # runtime/reopen_link_cutover.py: a linked reconsideration names
+            # an earlier event of this opportunity (any earlier event for a
+            # new one); anything else loses only the link, not the update.
+            linked = earlier_events.get(canonical_reopen_link(reopen) or "")
+            if linked is None or (
+                previous is not None and linked != opportunity_id
+            ):
+                errors.append(
+                    "opportunity_reopen_link_unknown:"
+                    f"{index}:{opportunity_id}"
+                )
 
         prior_state, _, _, _ = _previous_state_rows(previous)
         state_required = strict_research_state or prior_state is not None
@@ -1195,9 +1297,10 @@ def _payload(
     *,
     data: Mapping[str, Any],
     cycle_id: str,
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     identity = normalize_identity(row["identity"])
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     evidence = [_text(ref) for ref in row.get("evidence") or ()]
     snapshot = data.get("snapshot")
     snapshot = snapshot if isinstance(snapshot, Mapping) else {}
@@ -1223,7 +1326,11 @@ def _payload(
         "evidence_record_ids": list(dict.fromkeys(
             anchors[ref] for ref in evidence
         )),
-        "reopens_event_id": _text(row.get("reopens_event_id")) or None,
+        "reopens_event_id": (
+            canonical_reopen_link(row.get("reopens_event_id"))
+            if reopen_links_apply(data)
+            else _text(row.get("reopens_event_id")) or None
+        ),
         "observed_at": effective_as_of(data),
     }
     if payload["schema_version"] == 2:
@@ -1238,6 +1345,12 @@ def persist_opportunity_updates(
     receipt: Mapping[str, Any],
 ) -> int:
     """Append missing opportunity events and safely replay partial writes."""
+    from .admission_repair_cutover import (
+        persistence_view,
+        repaired_event_matches,
+    )
+
+    data = persistence_view(data)
     updates = data.get("opportunity_updates")
     if not isinstance(updates, list) or not updates:
         return 0
@@ -1251,9 +1364,11 @@ def persist_opportunity_updates(
             and _text(record["payload"].get("cycle_id")) == cycle_id
         )
     ]
-    errors = validate_opportunity_updates(
+    from .admission_policy import integrity_only
+
+    errors = integrity_only(validate_opportunity_updates(
         updates, data=data, records=base_records,
-    )
+    ))
     if errors:
         raise ValueError(
             "opportunity_update_reconciliation_failed:" + ",".join(errors)
@@ -1271,7 +1386,7 @@ def persist_opportunity_updates(
         event_id = _text(row.get("event_id"))
         opportunity_id = _text(row.get("opportunity_id"))
         record_id = _record_id(event_id)
-        payload = _payload(row, data=data, cycle_id=cycle_id)
+        payload = _payload(row, data=data, cycle_id=cycle_id, records=records)
         previous = current.get(opportunity_id)
         caused_by = [receipt_id]
         caused_by.extend(payload["evidence_record_ids"])
@@ -1282,12 +1397,18 @@ def persist_opportunity_updates(
         prior_record = existing.get(record_id)
         if prior_record is not None:
             if (
-                prior_record.get("payload") != payload
-                or prior_record.get("caused_by") != expected_causes
+                (
+                    prior_record.get("payload") != payload
+                    or prior_record.get("caused_by") != expected_causes
+                )
+                and not repaired_event_matches(
+                    prior_record, payload, expected_causes, data,
+                )
             ):
                 raise ValueError(
                     f"opportunity_event_payload_mismatch:{record_id}"
                 )
+            payload = dict(prior_record["payload"])
         else:
             journal.append(
                 record_id=record_id,
@@ -1360,6 +1481,48 @@ def backfill_opportunity_events(
     return added
 
 
+def with_broker_settled(
+    summary: Mapping[str, Any], settled: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """``summary`` (``opportunity_ledger_summary``) with ``broker_settled``
+    on each shown item, not rejected or invalidated, whose instrument is a
+    name the broker statement settled an assignment or exercise for
+    (runtime/book_events.py ``settled_events``): one line per event, the
+    name, the event word and its date, so the host closes a watch item
+    reconciling it instead of re-reading the trade feed. Never a contract,
+    quantity, strike or price."""
+    from .book_events import SETTLED_TYPES, canonical_underlying, settled_note
+
+    by_name: dict[str, list[str]] = {}
+    for row in settled:
+        if not isinstance(row, Mapping):
+            continue
+        name = canonical_underlying(row.get("underlying"))
+        day = _text(row.get("statement_date"))
+        if (name and row.get("event_type") in SETTLED_TYPES
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)):
+            by_name.setdefault(name, []).append(settled_note(
+                {"underlying": name, "event_type": row["event_type"],
+                 "statement_date": day}))
+    if not by_name or not isinstance(summary.get("items"), list):
+        return dict(summary)
+    items = []
+    for item in summary["items"]:
+        identity = item.get("identity") if isinstance(item, Mapping) else None
+        identity = identity if isinstance(identity, Mapping) else {}
+        name = canonical_underlying(_text(identity.get("instrument")).upper())
+        if (isinstance(item, Mapping) and name in by_name
+                and _text(item.get("state")) not in TERMINAL_STATES):
+            item = {**item, "broker_settled": by_name[name]}
+        items.append(item)
+    return {**summary, "items": items,
+            "what_this_means": _text(summary.get("what_this_means")) + (
+                " broker_settled: an assignment or exercise the broker "
+                "statement (Flex) settled on the item's name; resolve the "
+                "item's question about it with an opportunity update citing "
+                "it, never from the trade feed.")}
+
+
 def opportunity_ledger_summary(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -1392,12 +1555,19 @@ def opportunity_ledger_summary(
     ][:MAX_SOFT_COLLISIONS]
     revisit_counts: dict[str, Counter[str]] = {}
     revisit_pairs: dict[str, Counter[tuple[str, str]]] = {}
+    # Protocol v2 slice 2: the revisits each cycle reported, so a cycle
+    # without an agenda still counts the questions it actually worked on.
+    cycle_revisits: dict[str, list[tuple[str, str, str]]] = {}
     question_metrics: dict[tuple[str, str], dict[str, Any]] = {}
     recent_histories: dict[str, list[dict[str, Any]]] = {}
     history_counts: Counter[str] = Counter()
     seen_evidence_refs: dict[str, set[str]] = {}
     prior_evidence_refs: dict[str, set[str]] = {}
     prior_research_states: dict[str, str] = {}
+    # N12: the cycle that armed each active review trigger (first listed it
+    # active with its current condition). By prompts/host-task.md that run
+    # wrote the event playbook, so a fired trigger can name it.
+    armed_by: dict[str, dict[str, tuple[str, str]]] = {}
     observed_times = []
     history_records, history_failures = order_chain(records)
     if history_failures:
@@ -1407,6 +1577,22 @@ def opportunity_ledger_summary(
         opportunity_id = _text(payload.get("opportunity_id"))
         research_state = payload.get("research_state")
         revisit = payload.get("revisit")
+        if opportunity_id and isinstance(research_state, Mapping):
+            previous_armed = armed_by.get(opportunity_id, {})
+            current_armed: dict[str, tuple[str, str]] = {}
+            for trigger in research_state.get("review_triggers") or ():
+                if not isinstance(trigger, Mapping):
+                    continue
+                trigger_id = _text(trigger.get("id"))
+                if not trigger_id or _text(trigger.get("status")) != "active":
+                    continue
+                condition = _text(trigger.get("condition"))
+                prior = previous_armed.get(trigger_id)
+                current_armed[trigger_id] = (
+                    prior if prior is not None and prior[1] == condition
+                    else (_text(payload.get("cycle_id")), condition)
+                )
+            armed_by[opportunity_id] = current_armed
         if opportunity_id:
             raw_refs = payload.get("evidence")
             references = sorted({
@@ -1499,6 +1685,11 @@ def opportunity_ledger_summary(
         )
         if all(pair):
             revisit_pairs.setdefault(opportunity_id, Counter())[pair] += 1
+            cycle_revisits.setdefault(_text(payload.get("cycle_id")), []).append((
+                opportunity_id,
+                pair[1],
+                _text(revisit.get("expected_information_gain"))[:240],
+            ))
             metrics = question_metrics.setdefault(
                 (opportunity_id, pair[1]),
                 {
@@ -1537,6 +1728,23 @@ def opportunity_ledger_summary(
         )
         if considered_at is not None:
             observed_times.append(considered_at)
+        if "research_agenda" not in output:
+            # Protocol v2 slice 2: a director stage without an agenda (only
+            # post-cutover cycles write one) selected the questions its
+            # cycle revisited; nothing was considered and deferred.
+            candidates = [
+                {
+                    "opportunity_id": opportunity_id,
+                    "target_missing_information_id": question_id,
+                    "selected": True,
+                    "allocation_factors": {
+                        "expected_information_gain": gain,
+                    },
+                }
+                for opportunity_id, question_id, gain in cycle_revisits.get(
+                    _text(payload.get("cycle_id")), ()
+                )
+            ]
         for candidate in candidates:
             if not isinstance(candidate, Mapping):
                 continue
@@ -1655,6 +1863,13 @@ def opportunity_ledger_summary(
                 "opportunity_id": row.get("opportunity_id"),
             },
             "research_state": row.get("research_state"),
+            "review_trigger_armed_by": {
+                trigger_id: cycle_id
+                for trigger_id, (cycle_id, _condition) in armed_by.get(
+                    _text(row.get("opportunity_id")), {}
+                ).items()
+                if cycle_id
+            },
             "last_revisit": row.get("revisit"),
             "next_question_metrics": next_question_metrics(row),
             "revisit_metrics": {
@@ -1683,11 +1898,22 @@ def opportunity_ledger_summary(
         }
         for row in ordered[:limit]
     ]
+    identity_index = []
+    for row in ordered:
+        identity = row.get("identity")
+        identity = identity if isinstance(identity, Mapping) else {}
+        identity_index.append({
+            "opportunity_id": row.get("opportunity_id"),
+            "state": row.get("to_state"),
+            "instrument": identity.get("instrument"),
+            "strategy_family": identity.get("strategy_family"),
+        })
     return {
         "total": len(ordered),
         "counts_by_state": dict(sorted(state_counts.items())),
         "items": items,
         "not_shown": max(0, len(ordered) - len(items)),
+        "identity_index": identity_index,
         "soft_identity_collisions": soft_collisions,
         "what_this_means": (
             "Append-only current opportunity state. Exact identity duplicates "
@@ -1697,9 +1923,15 @@ def opportunity_ledger_summary(
             "or select opportunities. next_question_metrics surfaces age and "
             "prior selected/deferred history as context, never as a forced "
             "priority."
+            " review_trigger_armed_by names the cycle that armed each "
+            "active review trigger with its current condition."
             " recent_history reports bounded citation reuse and structural "
             "changes; first_seen_refs are not proof of new independent "
             "evidence or rising conviction. Filter the append-only audit "
             "journal by history_retrieval for omitted events."
+            " identity_index lists every current opportunity's instrument "
+            "and strategy_family, never cut, so a reader that needs the "
+            "full identity set (the discovery worker) does not depend on "
+            "the bounded items."
         ),
     }

@@ -7,10 +7,19 @@ import re
 from collections import Counter
 from typing import Any, Mapping, Sequence
 
+from .market_scout_cutover import (
+    MARKET_SCOUT_OPTIONAL_EFFECTIVE_AT,
+    PROTOCOL_V2_SLICE4_TEMPLATE_ENV,
+    market_scout_report_omitted,
+)
 from .opportunity_ledger import (
     identity_fingerprint,
     normalize_identity,
     opportunity_ledger_summary,
+)
+from .research_agenda_cutover import (
+    distinct_research_questions,
+    research_agenda_optional,
 )
 from .timestamps import effective_as_of
 from .tool_provenance import validate_tool_call_provenance
@@ -75,6 +84,10 @@ def _selected_specialist_count(data: Mapping[str, Any]) -> int:
         return 0
     output = director.get("output")
     output = output if isinstance(output, Mapping) else {}
+    if "research_agenda" not in output and research_agenda_optional(data):
+        # Protocol v2 slice 2: without an agenda, each distinct research
+        # question asked is one specialist investigation.
+        return distinct_research_questions(data.get("research") or ())
     agenda = output.get("research_agenda")
     agenda = agenda if isinstance(agenda, Mapping) else {}
     candidates = agenda.get("candidates")
@@ -355,6 +368,11 @@ def validate_market_scout(
 
     report = market_scout_report(data)
     if report is None:
+        if market_scout_report_omitted(data):
+            # Protocol v2 slice 4: after the cutover the report is optional.
+            # The stage stays required and is checked above; there are no
+            # scout calls, candidates, budget or agenda links to check.
+            return errors
         return errors + ["market_scout_report_invalid:missing"]
     expected = {
         "scope",
@@ -431,24 +449,66 @@ def _bounded(value: Any, limit: int = 280) -> str:
     return text if len(text) <= limit else text[:limit]
 
 
+def _report_ceremony(
+    template_retired: bool, cycles_without_report: int,
+) -> dict[str, Any]:
+    """Protocol v2 slice 4: the report is optional after the cutover. Only
+    then does FEEDBACK say when to send one; while the ceremony is active
+    it says the report is still expected."""
+    ceremony: dict[str, Any] = {
+        "status": "optional" if template_retired else "active",
+        "optional_for_cycles_after": MARKET_SCOUT_OPTIONAL_EFFECTIVE_AT,
+        "template_switch": PROTOCOL_V2_SLICE4_TEMPLATE_ENV,
+        "cycles_without_report_since_latest": cycles_without_report,
+    }
+    if template_retired:
+        ceremony["when_to_send"] = (
+            "only when this run actually scouted (for example an off-hours "
+            "exploration run); never to satisfy the template"
+        )
+    else:
+        ceremony["requirement"] = (
+            "still expected in every full review until the template drops "
+            "it (status optional)"
+        )
+    return ceremony
+
+
 def market_scout_summary(
     records: Sequence[Mapping[str, Any]],
+    *,
+    template_retired: bool = False,
 ) -> dict[str, Any]:
-    """Project the latest durable scout pass without ranking candidates."""
+    """Project the latest durable scout pass without ranking candidates.
+
+    Protocol v2 slice 4: a market_scout stage without a report (an optional
+    report omitted after the cutover) is not a scout pass. The latest pass
+    is the latest stage that carries a report; later stages without one are
+    only counted (``report_ceremony.cycles_without_report_since_latest``).
+    """
     stages = [
         row for row in records
         if row.get("record_type") == "cycle_stage"
         and isinstance(row.get("payload"), Mapping)
         and row["payload"].get("agent_id") == MARKET_SCOUT_STAGE_ID
     ]
-    if not stages:
+    with_report = [
+        row for row in stages
+        if isinstance(row["payload"].get("output"), Mapping)
+        and MARKET_SCOUT_REPORT_KEY in row["payload"]["output"]
+    ]
+    if not with_report:
         return {
             "available": False,
             "what_this_means": (
+                "No durable Market Scout report exists yet."
+                if stages else
                 "No durable Market Scout stage exists yet."
             ),
+            "report_ceremony": _report_ceremony(template_retired, len(stages)),
         }
-    latest = stages[-1]
+    latest = with_report[-1]
+    without_report = len(stages) - 1 - stages.index(latest)
     payload = latest["payload"]
     output = payload.get("output")
     output = output if isinstance(output, Mapping) else {}
@@ -491,11 +551,28 @@ def market_scout_summary(
     agenda_candidates = (
         agenda_candidates if isinstance(agenda_candidates, list) else []
     )
+    specialist_investigations = sum(
+        1 for row in agenda_candidates
+        if isinstance(row, Mapping) and row.get("selected") is True
+    )
+    if director and "research_agenda" not in director_output:
+        # Protocol v2 slice 2: a director stage without an agenda (only
+        # written for post-cutover cycles) counts the distinct research
+        # questions the cycle's decision stage recorded.
+        decision_output = next((
+            row["payload"].get("output") for row in cycle_stages
+            if row["payload"].get("agent_id") == "decision"
+        ), None)
+        decision_output = (
+            decision_output if isinstance(decision_output, Mapping) else {}
+        )
+        ex_ante = decision_output.get("ex_ante_snapshot")
+        ex_ante = ex_ante if isinstance(ex_ante, Mapping) else {}
+        specialist_investigations = distinct_research_questions(
+            ex_ante.get("evidence") or ()
+        )
     usage = {
-        "specialist_investigations": sum(
-            1 for row in agenda_candidates
-            if isinstance(row, Mapping) and row.get("selected") is True
-        ),
+        "specialist_investigations": specialist_investigations,
         "external_searches": kinds["external_search"],
         "deep_dives": kinds["deep_dive"],
         "opportunity_updates": len({
@@ -546,6 +623,7 @@ def market_scout_summary(
         "candidate_count": len(candidates),
         "candidates": projected,
         "not_shown": max(0, len(candidates) - len(projected)),
+        "report_ceremony": _report_ceremony(template_retired, without_report),
         "what_this_means": (
             "Latest host-authored discovery pass and mechanically derived "
             "budget use. Candidate order is not an investment ranking."

@@ -29,7 +29,7 @@ def expiry_input(*, decision="let_expire"):
     data = copy.deepcopy(built.canonical)
     instruction = {
         "id": "101",
-        "symbol": "META",
+        "symbol": "QYKX",
         "side": "SELL",
         "quantity": 6,
         "order_type": "LIMIT",
@@ -105,6 +105,10 @@ class InstructionExpiryValidationTests(unittest.TestCase):
             latest_input=data,
         )
         self.assertEqual(summary["decision_needed_count"], 1)
+        # #930: the whole row while a decision is needed.
+        from . import instruction_expiry
+        self.assertEqual(set(summary["row_template"]),
+                         set(instruction_expiry._ROW_FIELDS))
         self.assertEqual(
             summary["enforcement"],
             "advisory_until_success_gate",
@@ -247,7 +251,7 @@ class InstructionExpiryValidationTests(unittest.TestCase):
         }, {
             "operation": "create",
             "tool": "IBKR create order instruction",
-            "request": {"symbol": "META"},
+            "request": {"symbol": "QYKX"},
             "result": {"instruction_id": "202"},
             "instruction_id": "202",
         }, {
@@ -337,6 +341,7 @@ class InstructionExpiryPersistenceTests(unittest.TestCase):
             summary["items"][0]["decision_status"],
             "decision_recorded",
         )
+        self.assertNotIn("row_template", summary)
 
     def test_real_cycle_finalization_requires_decision_record(self):
         directory = Path(tempfile.mkdtemp(
@@ -374,3 +379,32 @@ class InstructionExpiryPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptyExpiryDecisionsTests(unittest.TestCase):
+    def test_empty_list_does_not_refuse_a_focused_run(self):
+        from .instruction_expiry import validate_instruction_expiry_decisions
+        self.assertEqual(
+            validate_instruction_expiry_decisions(
+                [], data={"host_input_schema_version": 5}, records=(),
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_instruction_expiry_decisions(
+                [{"x": 1}], data={"host_input_schema_version": 5}, records=(),
+            ),
+            ["instruction_expiry_decisions_require_schema_v3"],
+        )
+
+
+
+class HostBriefFieldListTests(unittest.TestCase):
+    def test_part_b_points_at_the_whole_row(self):
+        """#930: B8 named two keys, the host wrote what it named and the
+        cycle was refused on fields, id, rationale, pre-read and evidence."""
+        text = (Path(__file__).resolve().parents[1] / "prompts"
+                / "host-standing-schedule.md").read_text(encoding="utf-8")
+        section = text.split("- `instruction_expiry`:", 1)[1].split("\n- ", 1)[0]
+        self.assertIn("all ten keys of FEEDBACK\n`instruction_expiry.row_template`",
+                      section)

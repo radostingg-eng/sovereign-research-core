@@ -107,8 +107,8 @@ class CandidatesAreEnumeratedOnlyWhenAskedTests(unittest.TestCase):
 
     def snapshot_cycle(self, families=None):
         data = {"snapshot": {"attention_positions": [
-            {"symbol": "MSFT", "market_value": 2000.0, "market_price": 490.0},
-            {"symbol": "META", "market_value": 400.0, "market_price": 700.0}]}}
+            {"symbol": "QZXX", "market_value": 2000.0, "market_price": 490.0},
+            {"symbol": "QYKX", "market_value": 400.0, "market_price": 700.0}]}}
         if families is not None:
             data["families_to_explore"] = families
         return data
@@ -148,6 +148,28 @@ class CandidatesAreEnumeratedOnlyWhenAskedTests(unittest.TestCase):
                                   "snapshot": {}}])
         self.assertEqual(result["candidates"], [])
 
+    def test_a_non_list_request_never_breaks_feedback(self):
+        """Round 5 L32: an accepted input with families_to_explore 7 or true
+        raised TypeError here, so FEEDBACK and NEXT_RUN went unwritten."""
+        from .strategy_coverage import candidates_for
+        for value in (7, True, 1.5, {"family": "hedging"}, None):
+            with self.subTest(value=value):
+                result = candidates_for([self.snapshot_cycle(value)])
+                self.assertEqual(result["candidates"], [])
+                self.assertEqual(result["requested_families"], [])
+
+    def test_a_string_request_is_one_family(self):
+        from .strategy_coverage import candidates_for
+        result = candidates_for([self.snapshot_cycle("volatility-options")])
+        self.assertEqual(result["requested_families"], ["volatility_options"])
+        self.assertTrue(result["candidates"])
+
+    def test_non_string_items_are_ignored(self):
+        from .strategy_coverage import candidates_for
+        result = candidates_for(
+            [self.snapshot_cycle([7, None, "volatility_options", True])])
+        self.assertEqual(result["requested_families"], ["volatility_options"])
+
 
 class RecentReasoningStagnationTests(unittest.TestCase):
     def reasoning_cycle(self, status):
@@ -186,6 +208,9 @@ class RecentReasoningStagnationTests(unittest.TestCase):
         self.assertIn("host-owned", text)
         self.assertIn("provisional", text)
         self.assertIn("bounded experiment", text)
+        # Quota review 2026-10-28, finding 2: never a sale's level.
+        self.assertIn("Never author a sell or own level", text)
+        self.assertNotIn("decision threshold", text)
 
     def test_nested_snapshot_time_is_shown_in_recent_reasoning(self):
         data = self.reasoning_cycle("wait")
@@ -247,11 +272,11 @@ class ResearchAgendaHistoryTests(unittest.TestCase):
 
     def test_repeated_focus_is_counted_without_recommending_it(self):
         result = research_agenda_summary([
-            self.agenda_cycle("one", "HOOD", "event_driven"),
-            self.agenda_cycle("two", "HOOD", "event_driven"),
+            self.agenda_cycle("one", "QKVQ", "event_driven"),
+            self.agenda_cycle("two", "QKVQ", "event_driven"),
         ])
         self.assertEqual(
-            result["selection_counts"]["HOOD|event_driven"],
+            result["selection_counts"]["QKVQ|event_driven"],
             2,
         )
         self.assertIn("not instructions", result["what_this_means"])
@@ -273,12 +298,104 @@ class ResearchAgendaHistoryTests(unittest.TestCase):
 
     def test_nested_snapshot_time_is_shown_in_agenda_history(self):
         data = self.agenda_cycle(
-            "cycle-nested", "HOOD", "event_driven",
+            "cycle-nested", "QKVQ", "event_driven",
         )
         data["as_of"] = "top-level"
         data["snapshot"] = {"as_of": "nested"}
         result = research_agenda_summary([data])
         self.assertEqual(result["recent"][0]["as_of"], "nested")
+
+    def test_five_cycle_window_keeps_two_details_and_three_audit_rows(self):
+        inputs = [
+            self.agenda_cycle(
+                f"cycle-{index}", "QKVQ", "event_driven",
+            )
+            for index in range(5)
+        ]
+        for index, data in enumerate(inputs):
+            agenda = data["cognitive_stages"][0]["output"][
+                "research_agenda"
+            ]
+            agenda["selection_rationale"] = f"Rationale {index}."
+            agenda["candidates"][0]["candidate_id"] = f"selected-{index}"
+            agenda["candidates"][1]["candidate_id"] = f"rejected-{index}"
+
+        result = research_agenda_summary(inputs)
+
+        self.assertEqual(result["cycles_examined"], 5)
+        self.assertEqual(result["detail_cycles_shown"], 2)
+        self.assertEqual(result["detail_cycles_not_shown"], 3)
+        self.assertEqual(
+            [row["cycle_id"] for row in result["recent"]],
+            ["cycle-3", "cycle-4"],
+        )
+        self.assertEqual(
+            [row["cycle_id"] for row in result["older_index"]],
+            ["cycle-0", "cycle-1", "cycle-2"],
+        )
+        self.assertEqual(
+            result["older_index"][0]["selected_ids"],
+            ["selected-0"],
+        )
+        self.assertEqual(
+            result["older_index"][0]["rejected_ids"],
+            ["rejected-0"],
+        )
+        self.assertEqual(
+            result["older_index"][0]["selection_rationale"],
+            "Rationale 0.",
+        )
+        self.assertEqual(
+            result["selection_counts"]["QKVQ|event_driven"], 5,
+        )
+
+    def test_aggregate_counts_include_candidates_beyond_detail_cap(self):
+        data = self.agenda_cycle("cycle-many", "QKVQ", "event_driven")
+        agenda = data["cognitive_stages"][0]["output"]["research_agenda"]
+        agenda["candidates"] = [
+            {
+                "candidate_id": f"selected-{index}",
+                "instrument": f"instrument-{index}",
+                "strategy_family": "event_driven",
+                "trigger": "Fresh evidence.",
+                "selected": True,
+                "selection_reason": "Most relevant.",
+            }
+            for index in range(8)
+        ]
+
+        result = research_agenda_summary([data])
+
+        self.assertEqual(len(result["recent"][0]["selected"]), 6)
+        self.assertEqual(result["recent"][0]["not_shown"], 2)
+        self.assertEqual(sum(result["selection_counts"].values()), 8)
+        self.assertEqual(
+            len(result["older_index"]), 0,
+        )
+
+    def test_agenda_and_family_counts_share_one_scope(self):
+        """P1-2: 20 accepted inputs give both sections 20 cycles; the
+        agenda counts every candidate in them, not just the latest 5."""
+        inputs = [
+            self.agenda_cycle(f"cycle-{index:02d}", "QKVQ", "event_driven")
+            for index in range(19)
+        ] + [{"cycle_id": "cycle-19", "research": [
+            {"question": "q", "strategy_family": "garp"}]}]
+
+        families = coverage(inputs)
+        agenda = research_agenda_summary(inputs)
+
+        self.assertEqual(families["cycles_examined"], 20)
+        self.assertEqual(agenda["cycles_examined"], 20)
+        self.assertEqual(agenda["scope"], families["scope"])
+        self.assertEqual(agenda["agenda_cycles_examined"], 19)
+        self.assertEqual(agenda["selection_counts"]["QKVQ|event_driven"], 19)
+        self.assertEqual(
+            [row["cycle_id"] for row in agenda["older_index"]],
+            ["cycle-14", "cycle-15", "cycle-16"],
+        )
+        self.assertEqual(agenda["older_index_not_shown"], 14)
+        self.assertEqual(agenda["detail_cycles_not_shown"], 17)
 
 
 class OpenExperimentTests(unittest.TestCase):
@@ -319,6 +436,21 @@ class OpenExperimentTests(unittest.TestCase):
             later,
         ])
         self.assertEqual(result["open"], [])
+
+    def test_null_or_string_supersedes_never_breaks_feedback(self):
+        # A real cycle had decision.supersedes
+        # null; open_experiments raised and froze the executor's FEEDBACK.
+        null = {"cycle_id": "c-null", "decision": {
+            "status": "wait", "rationale": "r", "supersedes": None}}
+        text = {"cycle_id": "c-text", "decision": {
+            "status": "wait", "rationale": "r", "supersedes": "cycle-exp"}}
+        odd = {"cycle_id": "c-odd", "decision": {
+            "status": "wait", "rationale": "r", "supersedes": 7}}
+        result = open_experiments([
+            self.experiment_cycle("cycle-exp"), null, odd, text])
+        self.assertEqual(result["open"], [])
+        result = open_experiments([self.experiment_cycle("cycle-exp"), null])
+        self.assertEqual(len(result["open"]), 1)
 
     def test_nested_snapshot_time_is_used_for_experiment_history(self):
         data = self.experiment_cycle("cycle-exp")

@@ -5,6 +5,11 @@ import re
 import unicodedata
 from typing import Any, Mapping, Sequence
 
+from .event_probabilities import (
+    EVENT_PROBABILITIES_ROLE,
+    event_probabilities_digest,
+)
+
 ROLE_OUTPUT_CONTRACT_VERSION = 3
 SUPPORTED_ROLE_OUTPUT_CONTRACT_VERSIONS = frozenset({1, 2, 3})
 FALSIFICATION_FIELD = "falsification_conditions"
@@ -73,6 +78,29 @@ ROLE_STRING_FIELDS = {
     "deep_research": frozenset(),
     "discovery": frozenset(),
 }
+# Astra analyst panels (ops/astra_analysts.py, docs/ANALYSTS.md) are not a
+# worker role: their result is built and grounded on the Mac, so the digest
+# only bounds and reshapes it for FEEDBACK.research_inbox.
+ANALYST_PANEL_ROLE = "analyst_panel"
+ANALYST_PANEL_CONTRACT_VERSIONS = frozenset({1})
+ANALYST_OUTCOMES = ("ruled_for_side", "resolved_pending_fact", "unadjudicated")
+ANALYST_ACCEPTANCE_FIELDS = (
+    "disagreements",
+    "ruled_for_side",
+    "ruled_for_side_after_rebuttal",
+    "resolved_pending_fact",
+    "unadjudicated",
+    "adjudicated",
+)
+DECISIVE_FACT_FIELDS = (
+    "fact",
+    "resolves_for_bull_if",
+    "resolves_for_bear_if",
+    "source_url",
+    "expected_date",
+)
+MAX_ANALYST_OUTCOMES = 3
+MAX_ANALYST_SOURCES = 6
 
 
 def _fold_text(value: str) -> str:
@@ -293,12 +321,224 @@ def _bounded_list(value: Any) -> list[str]:
     return [str(item)[:600] for item in value[:3]]
 
 
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _texts(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [_text(item) for item in value if _text(item)]
+
+
+def _interleaved(*values: Any, limit: int = 3) -> list[str]:
+    columns = [_texts(value) for value in values]
+    merged = [
+        column[index][:600]
+        for index in range(max((len(column) for column in columns), default=0))
+        for column in columns
+        if index < len(column)
+    ]
+    return merged[:limit]
+
+
+def _analyst_citation(rows: Any) -> list[dict[str, str]]:
+    for row in rows if isinstance(rows, list) else ():
+        if (
+            isinstance(row, Mapping)
+            and row.get("grounded") is True
+            and _text(row.get("quote"))
+        ):
+            return [{
+                "source_id": _text(row.get("source_id"))[:16],
+                "url": _text(row.get("url"))[:300],
+                "quote": _text(row.get("quote"))[:300],
+            }]
+    return []
+
+
+def _decisive_fact_digest(value: Any) -> dict[str, str] | None:
+    fact = _mapping(value)
+    if fact.get("valid") is not True:
+        return None
+    return {field: _text(fact.get(field))[:300] for field in DECISIVE_FACT_FIELDS}
+
+
+def _analyst_outcome(
+    outcome: Mapping[str, Any],
+    *,
+    disagreements: Sequence[Any],
+    rulings: Mapping[str, Any],
+) -> dict[str, Any]:
+    index = outcome.get("disagreement_index")
+    round_ = outcome.get("round")
+    if round_ == 2:
+        decided = _mapping(rulings.get(_text(outcome.get("point_id"))))
+    elif type(index) is int and 0 <= index < len(disagreements):
+        decided = _mapping(disagreements[index])
+    else:
+        decided = {}
+    return {
+        "point_id": _text(outcome.get("point_id"))[:16] or None,
+        "topic": _text(outcome.get("topic"))[:300],
+        "outcome": outcome["outcome"],
+        "verdict": _text(outcome.get("verdict"))[:20],
+        "round": round_ if round_ in (1, 2) else None,
+        "reasoning": _text(decided.get("reasoning"))[:600],
+        "citations": _analyst_citation(decided.get("citations")),
+        "decisive_fact": (
+            _decisive_fact_digest(outcome.get("decisive_fact"))
+            if outcome["outcome"] == "resolved_pending_fact"
+            else None
+        ),
+    }
+
+
+def analyst_panel_digest(
+    value: Any,
+    *,
+    contract_version: int,
+) -> dict[str, Any] | None:
+    """Bounded FEEDBACK view of an analyst panel: the final ruling or the
+    challenger's summary, both sides' cases and every adjudicated point with
+    one verified citation or its dated decisive fact."""
+    if (
+        type(contract_version) is not int
+        or contract_version not in ANALYST_PANEL_CONTRACT_VERSIONS
+        or not isinstance(value, Mapping)
+    ):
+        return None
+    packet = value.get("packet")
+    acceptance = value.get("acceptance")
+    outcomes = value.get("outcomes")
+    bull = value.get("bull")
+    bear = value.get("bear")
+    if (
+        not isinstance(packet, Mapping)
+        or not isinstance(acceptance, Mapping)
+        or not isinstance(acceptance.get("adjudicated"), bool)
+        or not isinstance(outcomes, list)
+        or not isinstance(bull, Mapping)
+        or not isinstance(bear, Mapping)
+        or any(
+            not isinstance(row, Mapping)
+            or row.get("outcome") not in ANALYST_OUTCOMES
+            for row in outcomes
+        )
+    ):
+        return None
+    challenger = _mapping(value.get("challenger"))
+    rebuttal = _mapping(value.get("rebuttal"))
+    ruling = (
+        _mapping(rebuttal.get("ruling"))
+        if rebuttal.get("status") == "completed"
+        else {}
+    )
+    summary = _text(ruling.get("summary")) or _text(challenger.get("summary"))
+    if not summary:
+        return None
+    disagreements = challenger.get("disagreements")
+    rulings = {
+        _text(row.get("point_id")): row
+        for row in ruling.get("rulings") or ()
+        if isinstance(row, Mapping)
+    }
+    rows = [
+        _analyst_outcome(
+            outcome,
+            disagreements=(
+                disagreements if isinstance(disagreements, list) else []
+            ),
+            rulings=rulings,
+        )
+        for outcome in sorted(
+            outcomes,
+            key=lambda row: ANALYST_OUTCOMES.index(row["outcome"]),
+        )
+    ]
+    facts = [row for row in rows if row["decisive_fact"]]
+    next_evidence = _texts(challenger.get("next_evidence"))
+    leaning = (
+        _text(_mapping(ruling.get("adjudication")).get("leaning"))
+        or _text(_mapping(challenger.get("adjudication")).get("leaning"))
+    )
+    event = _mapping(packet.get("event"))
+    sources = [
+        {
+            "source_id": _text(source.get("source_id"))[:16],
+            "kind": _text(source.get("kind"))[:40],
+            "url": _text(source.get("url"))[:300],
+        }
+        for source in packet.get("sources") or ()
+        if isinstance(source, Mapping)
+    ]
+    return {
+        "role": ANALYST_PANEL_ROLE,
+        "output_contract_version": contract_version,
+        "summary": summary[:1200],
+        "suggested_next_question": (
+            (facts[0]["decisive_fact"]["fact"] if facts else "")
+            or (next_evidence[0] if next_evidence else "")
+            or _text(packet.get("question"))
+        )[:600],
+        "hypotheses": _bounded_list(
+            _texts([bull.get("summary"), bear.get("summary")])
+        ),
+        "evidence_needed": _bounded_list(next_evidence),
+        "counterevidence": _interleaved(
+            bull.get("would_change_view"), bear.get("would_change_view"),
+        ),
+        "uncertainties": _interleaved(bull.get("gaps"), bear.get("gaps")),
+        FALSIFICATION_FIELD: [
+            {
+                "claim": row["topic"] or row["decisive_fact"]["fact"],
+                "condition": (
+                    "bull if " + row["decisive_fact"]["resolves_for_bull_if"]
+                    + "; bear if " + row["decisive_fact"]["resolves_for_bear_if"]
+                )[:FALSIFICATION_TEXT_LIMIT],
+                "evidence_needed": (
+                    row["decisive_fact"]["fact"]
+                    + " (" + row["decisive_fact"]["source_url"]
+                    + ", expected " + row["decisive_fact"]["expected_date"] + ")"
+                )[:FALSIFICATION_TEXT_LIMIT],
+            }
+            for row in facts[:3]
+        ],
+        "role_output": {
+            "event": (
+                {
+                    "date": _text(event.get("date"))[:10],
+                    "description": _text(event.get("description"))[:300],
+                }
+                if event else None
+            ),
+            "leaning": leaning[:40] or None,
+            "acceptance": {
+                field: (
+                    acceptance.get(field)
+                    if isinstance(acceptance.get(field), (bool, int))
+                    else None
+                )
+                for field in ANALYST_ACCEPTANCE_FIELDS
+            },
+            "outcomes": rows[:MAX_ANALYST_OUTCOMES],
+            "outcomes_not_shown": max(0, len(rows) - MAX_ANALYST_OUTCOMES),
+            "sources": sources[:MAX_ANALYST_SOURCES],
+        },
+    }
+
+
 def role_result_digest(
     value: Any,
     *,
     role: str,
     contract_version: int = ROLE_OUTPUT_CONTRACT_VERSION,
 ) -> dict[str, Any] | None:
+    if role == ANALYST_PANEL_ROLE:
+        return analyst_panel_digest(value, contract_version=contract_version)
+    if role == EVENT_PROBABILITIES_ROLE:
+        return event_probabilities_digest(
+            value, contract_version=contract_version)
     if role not in ROLE_SPECIFIC_FIELDS:
         return None
     if role_result_validation_errors(

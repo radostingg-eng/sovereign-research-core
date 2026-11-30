@@ -29,6 +29,7 @@ profile, so it raises rather than returning a best guess.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -42,6 +43,7 @@ PROFILE_PATHS: tuple[str, ...] = (
     "audit",
     "audit_archive",
     "bootstrap",
+    "brain",
     "coordination",
     "experiments",
     "feedback_signals",
@@ -49,9 +51,13 @@ PROFILE_PATHS: tuple[str, ...] = (
     "goals",
     "host_input",
     "host_staging",
+    "operator",
     "portfolio",
     "recommendations",
+    "reports",
+    "research_inbox",
     "reviews",
+    "run_notes",
     "runs",
     "strategies",
     "theses",
@@ -61,6 +67,8 @@ PROFILE_PATHS: tuple[str, ...] = (
     "PARAMETERS.json",
     "STATE.json",
     "SOURCE_MANIFEST.json",
+    "corporate_actions.json",
+    "results_calendar_sources.json",
     "DELIVERY_STATE.json",
 )
 
@@ -90,6 +98,22 @@ def profile_root() -> Path:
 def is_split() -> bool:
     """True when profile state has been moved out of the code checkout."""
     return profile_root() != code_root()
+
+
+def local_state_dir(home_default: Path | str) -> Path:
+    """Host-local private state that must never enter a git tree: the
+    private book, the Flex spool, local caches.
+
+    An unsplit checkout keeps ``home_default`` unchanged. Once a profile is
+    attached the directory is namespaced by that profile, so two profiles
+    under one OS user never read each other's book or spool. An explicit
+    per-feature override (an env var the caller checks first) still wins.
+    """
+    base = Path(home_default).expanduser()
+    if not is_split():
+        return base
+    tag = hashlib.sha256(str(profile_root()).encode("utf-8")).hexdigest()[:16]
+    return base / "profiles" / tag
 
 
 def resolve(relpath: str | Path) -> Path:

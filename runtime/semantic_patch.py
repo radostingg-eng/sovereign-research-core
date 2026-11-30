@@ -79,6 +79,8 @@ def _resolve(
             _fail(f"missing_parent:{pointer}")
     last = tokens[-1]
     if isinstance(current, list):
+        if absent_last and last == "-":
+            return current, last, array_items
         if absent_last:
             _fail(f"add_array_item:{pointer}")
         if not last.isascii() or not last.isdecimal() or (
@@ -103,19 +105,75 @@ def _same_json_value(actual: Any, expected: Any) -> bool:
         _fail("non_json_preimage")
 
 
+def _derive_array_guard(
+    base: Mapping[str, Any], item_path: str
+) -> dict[str, Any] | None:
+    """Best-effort array_guard for an op the host left array_guards empty
+    on, built only from the base's own verified state at item_path. This is
+    safe precisely because the caller only invokes it for a replace/remove
+    that already carries an exact `expected` pre-image at the full path:
+    the host proved it saw the current element, so the element's own
+    identity field (not a guess) can stand in for a guard it forgot to
+    write. Returns None when no identity key is even present; any other
+    problem (wrong-typed value, non-unique identity) is left to the normal
+    per-guard validation below, which already reports it precisely.
+    """
+    holder, key, _ = _resolve(base, item_path)
+    item = holder[int(key)] if isinstance(holder, list) else holder[key]
+    if not isinstance(item, Mapping):
+        return None
+    ends_with_id = [
+        name for name in item
+        if isinstance(name, str) and name.endswith("_id")
+    ]
+    identity_key = ends_with_id[0] if ends_with_id else next(
+        (name for name in ("id", "symbol", "ticker") if name in item), None
+    )
+    if identity_key is None:
+        return None
+    return {
+        "array_item_path": item_path,
+        "identity_path": item_path + "/" + (
+            identity_key.replace("~", "~0").replace("/", "~1")
+        ),
+        "expected": item[identity_key],
+    }
+
+
 def _check_guards(
     base: Mapping[str, Any],
     pointer: str,
     array_items: list[str],
     guards: Any,
+    *,
+    derive_missing: bool = False,
 ) -> None:
-    if not isinstance(guards, list) or len(guards) != len(array_items):
+    if not isinstance(guards, list):
         _fail(f"array_guards_required:{pointer}")
+    if len(guards) != len(array_items):
+        if derive_missing and not guards and array_items:
+            derived = [
+                _derive_array_guard(base, item_path)
+                for item_path in array_items
+            ]
+            missing = [
+                item_path for item_path, guard in zip(array_items, derived)
+                if guard is None
+            ]
+            if missing:
+                _fail(
+                    f"array_guards_required:{pointer}:no_identity_key:"
+                    + ",".join(missing)
+                )
+            guards = derived
+        else:
+            _fail(f"array_guards_required:{pointer}")
     seen: set[str] = set()
     for guard in guards:
-        if not isinstance(guard, dict) or set(guard) != {
-            "array_item_path", "identity_path", "expected",
-        }:
+        if not isinstance(guard, dict) or set(guard) not in (
+            {"array_item_path", "identity_path", "expected"},
+            {"array_item_path", "identity_path", "expected", "expected_item"},
+        ):
             _fail(f"array_guard_shape:{pointer}")
         item_path = guard["array_item_path"]
         identity_path = guard["identity_path"]
@@ -158,6 +216,14 @@ def _check_guards(
                     candidate[candidate_key], guard["expected"]
                 )
         if matches != 1:
+            if matches > 1 and "expected_item" in guard:
+                # An ambiguous identity is unpatchable by itself; pin the
+                # exact sibling by requiring the guard to name its full
+                # current value, byte-for-byte, so there is no remaining
+                # ambiguity about which duplicate is being addressed.
+                index = int(item_path.rsplit("/", 1)[-1])
+                if _same_json_value(siblings[index], guard["expected_item"]):
+                    continue
             _fail(f"array_guard_not_unique:{identity_path}")
 
 
@@ -302,6 +368,83 @@ def _decode_base(
     return base
 
 
+def _operation_kind_and_expected(operation: Any) -> tuple[str, bool]:
+    """Classify one raw operation's shape without resolving it against the
+    base. Returns (kind, has_expected); has_expected is only meaningful for
+    replace (add is always False, remove is always True)."""
+    if not isinstance(operation, dict):
+        _fail("operation_shape")
+    kind = operation.get("op")
+    if kind == "replace":
+        # A replace omitting `expected` is only valid when the target
+        # object key turns out to be absent from the base -- the host
+        # meant an add and misnamed it. Accept the shape here; whether it
+        # is actually an absent key is decided once the target is resolved.
+        fields = set(operation)
+        if fields == {"op", "path", "expected", "value", "array_guards"}:
+            return kind, True
+        if fields == {"op", "path", "value", "array_guards"}:
+            return kind, False
+        _fail("operation_shape")
+    if kind == "add":
+        if set(operation) != {"op", "path", "value", "array_guards"}:
+            _fail("operation_shape")
+        return kind, False
+    if kind == "remove":
+        if set(operation) != {"op", "path", "expected", "array_guards"}:
+            _fail("operation_shape")
+        return kind, True
+    _fail("operation_shape")
+
+
+def _pinned_array_items(
+    base: Mapping[str, Any], operations: list[Any]
+) -> set[str]:
+    """Array items another op in this same patch already proves the host
+    addressed, by carrying a verified `expected` pre-image somewhere under
+    that item. An add crossing the same item can then reuse the item's own
+    identity instead of being refused for lacking a pre-image of its own --
+    the sibling op already establishes that this exact array element is the
+    one the host meant. Order-independent: this only reads `base` and each
+    operation's own claim, so it does not matter which op appears first.
+    Anything malformed here is silently skipped; the main loop below still
+    refuses the whole patch for it with the usual precise reason.
+    """
+    pinned: set[str] = set()
+    for operation in operations:
+        try:
+            kind, has_expected = _operation_kind_and_expected(operation)
+        except SemanticPatchError:
+            continue
+        if kind not in ("replace", "remove") or not has_expected:
+            continue
+        pointer = operation.get("path")
+        if not isinstance(pointer, str):
+            continue
+        try:
+            tokens = _tokens(pointer)
+        except SemanticPatchError:
+            continue
+        if tokens[0] in _IMMUTABLE_FIELDS:
+            continue
+        try:
+            holder, key, array_items = _resolve(base, pointer)
+        except SemanticPatchError:
+            continue
+        if not array_items:
+            continue
+        if (
+            (isinstance(holder, dict) and key not in holder)
+            or not _same_json_value(
+                holder[int(key) if isinstance(holder, list) else key],
+                operation.get("expected"),
+            )
+        ):
+            continue
+        pinned.update(array_items)
+    return pinned
+
+
 def materialize_semantic_patch(
     patch_bytes: bytes,
     *,
@@ -331,7 +474,21 @@ def materialize_semantic_patch(
         _fail("schema")
     if lexical_key in patch and patch[lexical_key] is None:
         _fail("lexical_shape")
+    if version == 2 and patch.get("lexical_edits") == []:
+        # An empty edit list means "no lexical repair", same as omitting it.
+        patch.pop("lexical_edits")
     output_name = patch["output_filename"]
+    if isinstance(output_name, str) and output_name.endswith(
+        ".semantic-patch.json"
+    ):
+        # The host sometimes names its output after the patch it wrote
+        # rather than the document that patch materializes. The materialized
+        # name always ends .semantic.json; derive it from the same stem and
+        # validate that instead, rather than refusing a merely-cosmetic
+        # mismatch.
+        output_name = (
+            output_name[: -len(".semantic-patch.json")] + ".semantic.json"
+        )
     if not isinstance(output_name, str) or not _SAFE_SEMANTIC_NAME.fullmatch(
         output_name
     ):
@@ -363,29 +520,48 @@ def materialize_semantic_patch(
     ):
         _fail("operations")
     paths: list[str] = []
+    list_appends: set[str] = set()
+    pinned_item_paths = _pinned_array_items(base, operations)
+    # Ops that cannot change the materialized result are skipped rather than
+    # refused: intake always sets corrects_candidate_id from base_id and the
+    # schema version is fixed, and a replace whose value equals its verified
+    # pre-image is a no-op. Retry targets are still enforced downstream.
+    effective: list[dict[str, Any]] = []
     for operation in operations:
-        if not isinstance(operation, dict):
-            _fail("operation_shape")
-        kind = operation.get("op")
-        fields = (
-            {"op", "path", "expected", "value", "array_guards"}
-            if kind == "replace"
-            else {"op", "path", "value", "array_guards"}
-            if kind == "add"
-            else set()
-        )
-        if set(operation) != fields:
-            _fail("operation_shape")
+        kind, has_expected = _operation_kind_and_expected(operation)
         pointer = operation["path"]
         tokens = _tokens(pointer)
         if tokens[0] in _IMMUTABLE_FIELDS:
+            if len(tokens) == 1 and kind in ("replace", "add"):
+                continue
             _fail(f"immutable_field:{pointer}")
         holder, key, array_items = _resolve(
             base, pointer, absent_last=kind == "add"
         )
-        _check_guards(base, pointer, array_items, operation["array_guards"])
-        if kind == "add":
-            if key in holder:
+        treat_as_add = kind == "add"
+        if kind == "replace" and not has_expected:
+            if isinstance(holder, dict) and key not in holder:
+                treat_as_add = True
+            else:
+                _fail("operation_shape")
+        if treat_as_add:
+            # No pre-image of its own; only derive if a sibling op in this
+            # same patch already verified the exact array item this add
+            # crosses.
+            derive_missing = bool(array_items) and all(
+                item in pinned_item_paths for item in array_items
+            )
+        else:
+            derive_missing = has_expected and kind in ("replace", "remove")
+        _check_guards(
+            base, pointer, array_items, operation["array_guards"],
+            derive_missing=derive_missing,
+        )
+        is_append = treat_as_add and isinstance(holder, list)
+        if treat_as_add:
+            if is_append:
+                pass  # "/-" appends; nothing existing is overwritten.
+            elif key in holder:
                 _fail(f"add_existing:{pointer}")
         elif (
             (isinstance(holder, dict) and key not in holder)
@@ -397,18 +573,53 @@ def materialize_semantic_patch(
         elif kind == "replace" and _same_json_value(
             operation["expected"], operation["value"]
         ):
-            _fail(f"no_change:{pointer}")
+            continue
         if any(
-            pointer == prior
+            (pointer == prior and not (
+                is_append and pointer in list_appends
+            ))
             or pointer.startswith(prior + "/")
             or prior.startswith(pointer + "/")
             for prior in paths
         ):
             _fail(f"overlapping_paths:{pointer}")
         paths.append(pointer)
+        effective.append(operation)
+        if is_append:
+            list_appends.add(pointer)
+    if not effective and lexical_key not in patch:
+        _fail("no_effective_operations")
+    operations = effective
     result = copy.deepcopy(base)
-    for operation in operations:
+    # Removes apply first, and within any one array target, from the
+    # highest index down. Deleting an array item shifts every later
+    # index; applying high-to-low means each remove's own pointer is
+    # still valid at the moment it runs, and it never disturbs the
+    # not-yet-applied removes still pending in the same array. add/
+    # replace then run in the original patch order against what remains.
+    def _remove_sort_key(operation: Mapping[str, Any]) -> tuple[str, int]:
+        pointer = operation["path"]
+        tokens = _tokens(pointer)
+        parent = "/" + "/".join(tokens[:-1])
+        last = tokens[-1]
+        index = int(last) if last.isascii() and last.isdecimal() else -1
+        return (parent, -index)
+
+    removes = [op for op in operations if op["op"] == "remove"]
+    others = [op for op in operations if op["op"] != "remove"]
+    for operation in sorted(removes, key=_remove_sort_key):
         holder, key, _ = _resolve(result, operation["path"])
+        if isinstance(holder, list):
+            del holder[int(key)]
+        else:
+            del holder[key]
+    for operation in others:
+        holder, key, _ = _resolve(
+            result, operation["path"], absent_last=operation["op"] == "add"
+        )
+        if isinstance(holder, list) and key == "-":
+            holder.append(copy.deepcopy(operation["value"]))
+            continue
         holder[int(key) if isinstance(holder, list) else key] = copy.deepcopy(
             operation["value"]
         )

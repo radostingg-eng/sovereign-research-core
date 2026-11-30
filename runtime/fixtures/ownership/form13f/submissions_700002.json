@@ -1,0 +1,24 @@
+{
+ "cik": "700002",
+ "name": "SOMEONE ELSE ENTIRELY LP",
+ "_fixture_note": "Synthetic: a CIK that resolves to another filer.",
+ "filings": {
+  "recent": {
+   "accessionNumber": [
+    "0000700002-26-000001"
+   ],
+   "filingDate": [
+    "2026-08-10"
+   ],
+   "reportDate": [
+    "2026-06-30"
+   ],
+   "form": [
+    "13F-HR"
+   ],
+   "primaryDocument": [
+    "primary_doc.xml"
+   ]
+  }
+ }
+}

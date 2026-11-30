@@ -9,47 +9,45 @@
   "evidence_calls": [
     {
       "producer": "portfolio",
-      "projection": {
-        "extractor": "json_pointer_v1",
-        "bindings": [
-          {
-            "source_path": "/net_liquidation_value",
-            "target_path": "/snapshot/net_liquidation_value"
-          },
-          {
-            "source_path": "/cash",
-            "target_path": "/snapshot/cash"
-          },
-          {
-            "source_path": "/positions",
-            "target_path": "/snapshot/positions"
-          }
-        ]
-      },
+      "projection": null,
       "call": {
-        "tool_call_id": "portfolio-read",
+        "tool_call_id": "portfolio-attestation",
         "kind": "connector_lookup",
         "tool": "Interactive Brokers (IBKR)",
         "call": {
-          "action": "get_portfolio",
+          "action": "get_account_positions",
           "arguments": {}
         },
         "result": {
-          "net_liquidation_value": 0.0,
-          "cash": 0.0,
-          "positions": []
+          "attestation_schema_version": 2,
+          "positions_scope": "attention",
+          "position_count": 40,
+          "cash_pct": 4.0,
+          "positions": [
+            {
+              "symbol": "XYZ",
+              "asset_class": "STK",
+              "side": "long",
+              "weight_pct": 1.5
+            }
+          ]
         },
         "provenance": {
-          "result_origin": "connector_response",
+          "result_origin": "host_attestation",
           "observed_at": "2026-09-16T22:00:00Z",
-          "source_refs": [],
+          "source_refs": [
+            {
+              "kind": "uri",
+              "value": "ibkr://account/portfolio/attention"
+            }
+          ],
           "capture": {
             "schema_version": 2,
-            "representation": "canonical_response",
+            "representation": "host_attestation_response",
             "redactions": [],
-            "capture_origin": "direct_connector_response",
+            "capture_origin": "host_attestation",
             "request_redactions": [],
-            "reconstruction_status": "exact_response"
+            "reconstruction_status": "host_attestation_exact"
           },
           "web_sources": []
         }
@@ -99,17 +97,9 @@
     },
     {
       "producer": "account_orders",
-      "projection": {
-        "extractor": "json_pointer_v1",
-        "bindings": [
-          {
-            "source_path": "/orders",
-            "target_path": "/snapshot/open_orders"
-          }
-        ]
-      },
+      "projection": null,
       "call": {
-        "tool_call_id": "account-orders-read",
+        "tool_call_id": "account-orders-attestation",
         "kind": "connector_lookup",
         "tool": "Interactive Brokers (IBKR)",
         "call": {
@@ -117,19 +107,25 @@
           "arguments": {}
         },
         "result": {
+          "attestation_schema_version": 1,
           "orders": []
         },
         "provenance": {
-          "result_origin": "connector_response",
+          "result_origin": "host_attestation",
           "observed_at": "2026-09-16T22:00:00Z",
-          "source_refs": [],
+          "source_refs": [
+            {
+              "kind": "uri",
+              "value": "ibkr://account/orders/current"
+            }
+          ],
           "capture": {
             "schema_version": 2,
-            "representation": "canonical_response",
+            "representation": "host_attestation_response",
             "redactions": [],
-            "capture_origin": "direct_connector_response",
+            "capture_origin": "host_attestation",
             "request_redactions": [],
-            "reconstruction_status": "exact_response"
+            "reconstruction_status": "host_attestation_exact"
           },
           "web_sources": []
         }
@@ -137,17 +133,9 @@
     },
     {
       "producer": "account_trades",
-      "projection": {
-        "extractor": "json_pointer_v1",
-        "bindings": [
-          {
-            "source_path": "/trades",
-            "target_path": "/snapshot/trades"
-          }
-        ]
-      },
+      "projection": null,
       "call": {
-        "tool_call_id": "account-trades-read",
+        "tool_call_id": "account-trades-attestation",
         "kind": "connector_lookup",
         "tool": "Interactive Brokers (IBKR)",
         "call": {
@@ -155,19 +143,25 @@
           "arguments": {}
         },
         "result": {
+          "attestation_schema_version": 1,
           "trades": []
         },
         "provenance": {
-          "result_origin": "connector_response",
+          "result_origin": "host_attestation",
           "observed_at": "2026-09-16T22:00:00Z",
-          "source_refs": [],
+          "source_refs": [
+            {
+              "kind": "uri",
+              "value": "ibkr://account/trades/current"
+            }
+          ],
           "capture": {
             "schema_version": 2,
-            "representation": "canonical_response",
+            "representation": "host_attestation_response",
             "redactions": [],
-            "capture_origin": "direct_connector_response",
+            "capture_origin": "host_attestation",
             "request_redactions": [],
-            "reconstruction_status": "exact_response"
+            "reconstruction_status": "host_attestation_exact"
           },
           "web_sources": []
         }
@@ -275,9 +269,16 @@
     "overlap": "none_open"
   },
   "snapshot": {
-    "net_liquidation_value": 0.0,
-    "cash": 0.0,
-    "positions": [],
+    "positions": [
+      {
+        "symbol": "XYZ",
+        "asset_class": "STK",
+        "side": "long",
+        "weight_pct": 1.5
+      }
+    ],
+    "cash_pct": 4.0,
+    "position_count": 40,
     "open_orders": [],
     "trades": [],
     "order_instructions": []
@@ -473,6 +474,16 @@
         "forecast-example-opportunity-price-20260930"
       ]
     },
+    "change_conditions": [
+      {
+        "id": "reconsider-price",
+        "condition": "New evidence invalidates the opportunity-price premise.",
+        "observation_rule": "Compare the next verified price observation with the premise.",
+        "evidence": [
+          "stage:research_director"
+        ]
+      }
+    ],
     "experiment": null,
     "instruction": null
   },

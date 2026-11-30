@@ -204,6 +204,30 @@ class HostcycleRunnerRecoveryTests(unittest.TestCase):
             tree,
         )
 
+    def test_pending_next_run_and_rendered_thesis_are_published(self):
+        # The runtime writes NEXT_RUN.json and rendered theses every pass.
+        (self.worker / "host_input").mkdir(exist_ok=True)
+        (self.worker / "host_input" / "NEXT_RUN.json").write_text(
+            "{}\n", encoding="utf-8")
+        (self.worker / "theses").mkdir(exist_ok=True)
+        (self.worker / "theses" / "XYZ.md").write_text(
+            "# XYZ\n", encoding="utf-8")
+
+        result = run(
+            str(RUNNER),
+            str(self.worker),
+            check=False,
+            env=self.env,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tree = run(
+            "git", "--git-dir", str(self.remote),
+            "ls-tree", "-r", "--name-only", "main",
+        ).stdout
+        self.assertIn("host_input/NEXT_RUN.json", tree)
+        self.assertIn("theses/XYZ.md", tree)
+
     def test_schedule_watchdog_lock_does_not_jam_pending_ledger(self):
         ledger = self.worker / "runs" / "SCHEDULE_EVENTS.jsonl"
         ledger.parent.mkdir(parents=True, exist_ok=True)

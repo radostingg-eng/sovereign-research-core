@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from .audit_store import AuditJournal
+from .schema_versions import STRUCTURED_HOST_INPUT_VERSIONS
 from .timestamps import effective_as_of, parse_iso_timestamp
 from .tool_inventory import (
     full_inventory_for_record,
@@ -172,7 +173,7 @@ def validate_tool_probations(
         return ["tool_probations_must_be_a_list"]
     if len(rows) > MAX_TOOL_PROBATIONS_PER_CYCLE:
         return ["tool_probations_too_many"]
-    if data.get("host_input_schema_version") not in {3, 4}:
+    if data.get("host_input_schema_version") not in STRUCTURED_HOST_INPUT_VERSIONS:
         return ["tool_probations_require_schema_v3"]
 
     cycle_as_of = parse_iso_timestamp(effective_as_of(data))

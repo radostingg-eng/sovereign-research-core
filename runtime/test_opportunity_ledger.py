@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from .feedback_diet import load_read_model
+from .admission_policy import classify_error, quarantine_quality_errors
 from .audit_store import AuditJournal
 from .opportunity_ledger import (
     backfill_opportunity_events,
@@ -105,6 +107,18 @@ def input_with(*updates, cycle_id="cycle-opportunity", **overrides):
 
 
 class OpportunityValidationTests(unittest.TestCase):
+    def test_focused_schema_validates_real_opportunity_fields(self):
+        data = input_with(event())
+        data["host_input_schema_version"] = 5
+        self.assertEqual(validate_opportunity_updates(
+            data["opportunity_updates"], data=data, records=[],
+        ), [])
+        data["opportunity_updates"][0]["thesis"] = ""
+        self.assertIn("opportunity_update_field_required:0:thesis",
+                      validate_opportunity_updates(
+                          data["opportunity_updates"], data=data, records=[],
+                      ))
+
     def test_initial_event_has_stable_normalized_identity(self):
         data = input_with(event())
         self.assertEqual(
@@ -150,11 +164,19 @@ class OpportunityValidationTests(unittest.TestCase):
 
     def test_evidence_must_resolve_inside_the_current_cycle(self):
         data = input_with(event(evidence=["finding:missing"]))
-        self.assertIn(
-            "opportunity_evidence_invalid:0:dangling_ref:finding:missing",
-            validate_opportunity_updates(
-                data["opportunity_updates"], data=data, records=[]),
-        )
+        errors = validate_opportunity_updates(
+            data["opportunity_updates"], data=data, records=[])
+        matches = [
+            error for error in errors
+            if error.startswith(
+                "opportunity_evidence_invalid:0:dangling_ref:finding:missing:"
+            )
+        ]
+        self.assertEqual(len(matches), 1)
+        # The dangling-ref detail names every current-cycle stage/finding
+        # anchor actually available this cycle, so the host's fix guidance
+        # can point at a real one instead of guessing.
+        self.assertIn("available=", matches[0])
 
     def test_terminal_reopen_requires_latest_event_record(self):
         terminal = input_with(
@@ -356,6 +378,67 @@ class OpportunityValidationTests(unittest.TestCase):
             [],
         )
 
+    def _linked_agenda_errors(self, update):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "first.json"
+        first = input_with(event(research_state=research_state()))
+        path.write_text(json.dumps(first), encoding="utf-8")
+        journal = AuditJournal(root / "journal.jsonl")
+        with patch(
+            "runtime.run_host_cycle.load_journal_records",
+            return_value=[],
+        ):
+            run_one(path, journal)
+
+        second = input_with(update, cycle_id="cycle-second")
+        scout = next(
+            row for row in second["cognitive_stages"]
+            if row["stage_id"] == "market_scout"
+        )
+        scout["output"]["market_scout_report"]["candidates"][0][
+            "identity"
+        ] = identity()
+        director = next(
+            row for row in second["cognitive_stages"]
+            if row["stage_id"] == "research_director"
+        )
+        director["output"]["research_agenda"]["candidates"][0].update({
+            "instrument": "VRT",
+            "strategy_family": "special_situations",
+            "opportunity_id": "vrt-special-situation",
+        })
+        return validate_opportunity_updates(
+            second["opportunity_updates"],
+            data=second,
+            records=journal.read(),
+            require_research_state=True,
+        )
+
+    def test_linked_agenda_state_transition_satisfies_revisit_rule(self):
+        # Real vstval1 shape: a watch->researching style transition with
+        # research_state and revisit null is itself the append-only event.
+        errors = self._linked_agenda_errors(event(
+            event_id="vrt-researching",
+            from_state="new",
+            to_state="researching",
+            research_state=research_state(),
+            revisit=None,
+        ))
+        self.assertEqual(errors, [])
+
+    def test_linked_agenda_no_change_update_without_revisit_still_warns(self):
+        errors = self._linked_agenda_errors(event(
+            event_id="vrt-unchanged",
+            from_state="new",
+            to_state="new",
+            research_state=research_state(),
+            revisit=None,
+        ))
+        self.assertIn(
+            "opportunity_agenda_revisit_required:0:vrt-special-situation",
+            errors,
+        )
+
     def test_legacy_event_has_one_explicit_initialization_path(self):
         root = Path(tempfile.mkdtemp(prefix="opportunity-legacy-state-"))
         path = root / "legacy.json"
@@ -447,9 +530,8 @@ class OpportunityPersistenceTests(unittest.TestCase):
             ["worker_research_projection"],
         )
         self.assertEqual(after[-1]["payload"]["items"], [])
-        feedback = json.loads(
-            (feedback_dir / "FEEDBACK.json").read_text(encoding="utf-8")
-        )
+        feedback = load_read_model(
+            (feedback_dir / "FEEDBACK.json"))
         self.assertEqual(
             feedback["opportunity_ledger"]["items"][0]["recent_history"][
                 0
@@ -583,6 +665,50 @@ class OpportunityPersistenceTests(unittest.TestCase):
                     errors,
                 )
                 self.assertEqual(errors, [])
+
+    def test_review_trigger_armed_by_names_the_cycle_that_set_it(self):
+        """N12: the run that parked the item on an event trigger (its
+        playbook) stays named while later runs keep the trigger; a changed
+        condition re-arms it in the run that changed it."""
+        report = {
+            "id": "vrt-q3-report-20261029",
+            "condition": "Q3 report is published on October 29, 2026.",
+            "status": "active",
+        }
+
+        def payload(event_id, cycle_id, observed_at, trigger):
+            row = event(
+                event_id=event_id, from_state="new", to_state="new",
+                cycle_id=cycle_id, observed_at=observed_at,
+                research_state=research_state(extra_triggers=(trigger,)),
+            )
+            row["identity_fingerprint"] = identity_fingerprint(identity())
+            return {"record_id": f"opportunity-event:{event_id}",
+                    "record_type": "opportunity_event",
+                    "created_at": observed_at, "payload": row}
+
+        records = [
+            payload("vrt-playbook", "cycle-vrtq3playbook1",
+                    "2026-10-26T08:00:00Z", report),
+            payload("vrt-later", "cycle-later", "2026-10-27T08:00:00Z",
+                    report),
+        ]
+        armed = opportunity_ledger_summary(records)["items"][0][
+            "review_trigger_armed_by"]
+        self.assertEqual(armed, {
+            "new-company-economics": "cycle-vrtq3playbook1",
+            "vrt-q3-report-20261029": "cycle-vrtq3playbook1",
+        })
+
+        moved = {**report,
+                 "condition": "Q3 report is published on October 30, 2026."}
+        records.append(payload("vrt-moved", "cycle-moved",
+                               "2026-10-28T08:00:00Z", moved))
+        armed = opportunity_ledger_summary(records)["items"][0][
+            "review_trigger_armed_by"]
+        self.assertEqual(armed["vrt-q3-report-20261029"], "cycle-moved")
+        self.assertEqual(armed["new-company-economics"],
+                         "cycle-vrtq3playbook1")
 
     def test_next_question_metrics_surface_age_and_deferrals(self):
         state = research_state()
@@ -863,6 +989,222 @@ class OpportunityPersistenceTests(unittest.TestCase):
             both[second]["recent_history"][0]["first_seen_refs"],
             ["finding:shared"],
         )
+
+
+def after_reopen_link_cutover():
+    return patch(
+        "runtime.reopen_link_cutover.REOPEN_LINK_EFFECTIVE_AT",
+        "2026-09-01T00:00:00Z",
+    )
+
+
+def parked_state():
+    return research_state(extra_triggers=({
+        "id": "q3-results",
+        "condition": "Q3 results are published on 2026-09-10.",
+        "status": "active",
+    },))
+
+
+class ReopenLinkTests(unittest.TestCase):
+    """runtime/reopen_link_cutover.py (#416 P1-5): a reconsideration on a
+    changed trigger links the earlier event it reworks."""
+
+    VRT = "vrt-special-situation"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="opportunity-reopen-link-"))
+        self.journal = AuditJournal(self.root / "journal.jsonl")
+        self.run_cycle(input_with(
+            event(),
+            event(
+                event_id="vrt-parked",
+                from_state="new",
+                to_state="watch",
+                research_state=parked_state(),
+            ),
+            event(
+                event_id="mu-new",
+                opportunity_id="mu-memory-cycle",
+                identity=identity(instrument="MU", thesis_key="memory cycle"),
+            ),
+        ), "parked.json")
+
+    def run_cycle(self, data, name):
+        path = self.root / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with patch(
+            "runtime.run_host_cycle.load_journal_records",
+            return_value=[],
+        ):
+            return run_one(path, self.journal)
+
+    def rework(self, link, *, event_id="vrt-reworked", cycle_id=None,
+               **overrides):
+        values = {
+            "event_id": event_id,
+            "from_state": "watch",
+            "to_state": "researching",
+            "research_state": parked_state(),
+            "reopens_event_id": link,
+        }
+        values.update(overrides)
+        return input_with(
+            event(**values), cycle_id=cycle_id or f"cycle-{event_id}",
+        )
+
+    def errors(self, data):
+        return validate_opportunity_updates(
+            data["opportunity_updates"], data=data, records=self.journal.read(),
+        )
+
+    def events(self):
+        return {
+            row["record_id"]: row["payload"]
+            for row in self.journal.read()
+            if row["record_type"] == "opportunity_event"
+        }
+
+    def test_before_the_cutover_a_link_on_a_rework_still_drops_the_update(self):
+        self.assertEqual(
+            self.errors(self.rework("opportunity-event:vrt-parked")),
+            [f"opportunity_reopen_invalid:0:{self.VRT}"],
+        )
+
+    def test_a_link_to_an_earlier_event_of_the_same_opportunity_is_valid(self):
+        with after_reopen_link_cutover():
+            for link in (
+                "opportunity-event:vrt-parked", "vrt-parked",
+                "opportunity-event:vrt-new",
+            ):
+                with self.subTest(link=link):
+                    self.assertEqual(self.errors(self.rework(link)), [])
+
+    def test_an_unmatched_link_is_quality_and_loses_only_the_field(self):
+        with after_reopen_link_cutover():
+            for link in ("opportunity-event:never-written", "mu-new"):
+                with self.subTest(link=link):
+                    data = self.rework(link)
+                    errors = self.errors(data)
+                    self.assertEqual(
+                        errors,
+                        [f"opportunity_reopen_link_unknown:0:{self.VRT}"],
+                    )
+                    self.assertEqual(classify_error(errors[0]), "quality")
+                    kept, actions = quarantine_quality_errors(data, errors)
+                    self.assertEqual(
+                        actions[0]["action"],
+                        "dropped:opportunity_updates[0].reopens_event_id",
+                    )
+                    row = kept["opportunity_updates"][0]
+                    self.assertEqual(row["event_id"], "vrt-reworked")
+                    self.assertNotIn("reopens_event_id", row)
+                    self.assertEqual(self.errors(kept), [])
+
+    def test_a_new_opportunity_may_link_any_earlier_event(self):
+        data = input_with(event(
+            event_id="vrt-alt-new",
+            opportunity_id="vrt-alt",
+            identity=identity(thesis_key="grid backlog angle"),
+            reopens_event_id="opportunity-event:vrt-parked",
+        ), cycle_id="cycle-opportunity-alt")
+        self.assertEqual(
+            self.errors(data), ["opportunity_reopen_invalid:0:vrt-alt"],
+        )
+        with after_reopen_link_cutover():
+            self.assertEqual(self.errors(data), [])
+
+    def test_a_terminal_reopen_still_needs_the_latest_event(self):
+        self.run_cycle(self.rework(
+            None, event_id="vrt-rejected", to_state="rejected",
+        ), "rejected.json")
+        reopened = self.rework(
+            "vrt-rejected", event_id="vrt-reopened",
+            from_state="rejected", to_state="new",
+        )
+        invalid = [f"opportunity_reopen_invalid:0:{self.VRT}"]
+        self.assertEqual(self.errors(reopened), invalid)
+        with after_reopen_link_cutover():
+            self.assertEqual(self.errors(reopened), [])
+            reopened["opportunity_updates"][0]["reopens_event_id"] = (
+                "vrt-parked"
+            )
+            self.assertEqual(self.errors(reopened), invalid)
+
+    def test_admission_persists_the_record_id_and_drops_an_unmatched_link(self):
+        with after_reopen_link_cutover():
+            self.run_cycle(self.rework("vrt-parked"), "rework.json")
+            self.run_cycle(self.rework(
+                "opportunity-event:never-written", event_id="vrt-parked-again",
+                from_state="researching", to_state="watch",
+            ), "unmatched.json")
+        events = self.events()
+        self.assertEqual(
+            events["opportunity-event:vrt-reworked"]["reopens_event_id"],
+            "opportunity-event:vrt-parked",
+        )
+        self.assertIsNone(
+            events["opportunity-event:vrt-parked-again"]["reopens_event_id"]
+        )
+        receipt = next(
+            row["payload"] for row in self.journal.read()
+            if row["record_id"] == "cycle-receipt:cycle-vrt-parked-again"
+        )
+        self.assertIn(
+            f"opportunity_reopen_link_unknown:0:{self.VRT}",
+            receipt["admission_warnings"],
+        )
+
+    # NEXT_RUN lists do_not_revisit as ids only in the US session (#665);
+    # pin the off-hours shape so the test does not depend on the clock.
+    @patch("runtime.work_order.in_us_session", return_value=False)
+    def test_feedback_template_and_next_run_show_the_link_after_the_cutover(
+        self, _in_us_session,
+    ):
+        feedback_dir = self.root / "host_input"
+        feedback_dir.mkdir()
+        argv = [
+            "--input-dir", str(feedback_dir),
+            "--journal", str(self.journal.path),
+            "--refresh-feedback-only",
+        ]
+        with patch(
+            "runtime.reopen_link_cutover.REOPEN_LINK_EFFECTIVE_AT",
+            "2099-01-01T00:00:00Z",
+        ):
+            self.assertEqual(run_host_cycle_main(argv), 0)
+        feedback = load_read_model(
+            (feedback_dir / "FEEDBACK.json"))
+        self.assertNotIn(
+            "reopens_event_ids",
+            feedback["next_candidate_template"]["opportunity_updates_legend"],
+        )
+        with after_reopen_link_cutover():
+            self.assertEqual(run_host_cycle_main(argv), 0)
+        feedback = load_read_model(
+            (feedback_dir / "FEEDBACK.json"))
+        template = feedback["next_candidate_template"]
+        self.assertEqual(
+            template["opportunity_updates_legend"]["reopens_event_ids"][
+                self.VRT
+            ],
+            "opportunity-event:vrt-parked",
+        )
+        self.assertIsNone(
+            template["opportunity_updates"][0]["reopens_event_id"]
+        )
+        # The whole order (the host's file lists parked ids as lines).
+        next_run = load_read_model(feedback_dir / "NEXT_RUN.json")
+        rows = {
+            row["id"]: row
+            for row in next_run["fired_triggers"] + next_run["do_not_revisit"]
+            if row.get("opportunity_id") == self.VRT
+        }
+        self.assertEqual(
+            rows["q3-results"]["reopens_event_id"],
+            "opportunity-event:vrt-parked",
+        )
+        self.assertNotIn("reopens_event_id", rows["new-company-economics"])
 
 
 if __name__ == "__main__":  # pragma: no cover

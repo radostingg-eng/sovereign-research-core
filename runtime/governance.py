@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .miss_scoring_cutover import MISS_SCORING_EFFECTIVE_AT, miss_scoring_applies
+
 ACTIONS = {"support", "modify", "reject", "insufficient_evidence"}
 DIVERGENCES = {"none", "evidence_drift", "reasoning_gap", "portfolio_gap", "instrument_gap", "tax_or_cost_gap", "data_conflict"}
 
@@ -516,6 +518,70 @@ def goal_terminal_status(
     return "missed"
 
 
+def _aware_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _at_or_after_deadline(goal: Mapping[str, Any], observed_at: Any) -> bool:
+    deadline = _aware_time(goal.get("deadline"))
+    observed = _aware_time(observed_at)
+    return deadline is not None and observed is not None and observed >= deadline
+
+
+def goal_invalidation_declined(
+    goal: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    cycle_as_of: Any,
+) -> bool:
+    """N10: an invalidation declared at or after the goal's own deadline is
+    a miss. Effective-dated (runtime/miss_scoring_cutover.py)."""
+    return (
+        request.get("closure_basis") == "invalidated"
+        and miss_scoring_applies(cycle_as_of)
+        and _at_or_after_deadline(goal, request.get("observed_at"))
+    )
+
+
+def goal_close_terminal_status(
+    goal: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    cycle_as_of: Any,
+) -> str | None:
+    """Runtime-owned terminal status for one validated close request."""
+    if request.get("closure_basis") == "invalidated":
+        if goal_invalidation_declined(goal, request, cycle_as_of=cycle_as_of):
+            return "missed"
+        return "invalidated"
+    return goal_terminal_status(goal, request.get("observed_value"))
+
+
+def scored_goal_status(payload: Mapping[str, Any]) -> Any:
+    """N10 reading of one closed-goal record, for summaries only.
+
+    A record closed as invalidated at or after its own deadline reads as
+    missed. It covers records persisted before the cutover (the 2026-10-09
+    close of goal-20260918-live-goal-lifecycle); the journal is never
+    rewritten.
+    """
+    status = payload.get("terminal_status")
+    goal = payload.get("goal")
+    if (
+        status == "invalidated"
+        and isinstance(goal, Mapping)
+        and _at_or_after_deadline(goal, payload.get("closed_at"))
+    ):
+        return "missed"
+    return status
+
+
 def _grade_numeric(goal: Mapping[str, Any], target: float, observed: float) -> str:
     direction = goal_direction(goal)
     if direction is None:
@@ -654,6 +720,8 @@ def evaluate_goal_observations(
                 ),
                 allowed_causes=causes,
             )
+            from .self_set_goals import relax_mixed_metric
+            problems = relax_mixed_metric(goal, problems)
             if problems:
                 results.append({
                     "index": index,
@@ -779,11 +847,17 @@ def created_goal_states(
     return created
 
 
-def closed_goal_states(
+GOAL_REGRADE_RECORD_TYPE = "goal_regrade"
+GOAL_REGRADE_SCHEMA_VERSION = 1
+MAX_GOAL_REGRADE_REASON_CHARS = 600
+
+
+def _latest_closed_goal_records(
     records: Sequence[Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Latest valid closed state per goal, ordered by journal append."""
-    latest: dict[str, tuple[int, dict[str, Any]]] = {}
+) -> dict[str, tuple[int, str, dict[str, Any]]]:
+    """Per goal: (journal index, record id, payload) of its latest
+    goal_event, kept only when that event closed the goal."""
+    latest: dict[str, tuple[int, str, dict[str, Any]]] = {}
     for index, record in enumerate(records):
         if record.get("record_type") != "goal_event":
             continue
@@ -792,10 +866,148 @@ def closed_goal_states(
             continue
         goal_id = str(payload.get("goal_id", "")).strip()
         if goal_id:
-            latest[goal_id] = (index, dict(payload))
+            latest[goal_id] = (
+                index, str(record.get("record_id") or ""), dict(payload))
+    return {
+        goal_id: row for goal_id, row in latest.items()
+        if row[2].get("status") == "closed"
+    }
+
+
+def latest_goal_regrades(
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """N10: the latest append-only re-grade of each closed goal.
+
+    A ``goal_regrade`` record corrects the terminal status of one closed
+    goal_event without rewriting it. Only a re-grade naming the goal's
+    current closing record (``regrades_record_id``) with a valid terminal
+    status counts; the latest such record wins. Returns, per goal id, the
+    re-grade payload plus its ``record_id``.
+    """
+    closed = _latest_closed_goal_records(records)
+    regrades: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if record.get("record_type") != GOAL_REGRADE_RECORD_TYPE:
+            continue
+        payload = record.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        goal_id = str(payload.get("goal_id", "")).strip()
+        target = closed.get(goal_id)
+        if (
+            target is None
+            or payload.get("regrades_record_id") != target[1]
+            or payload.get("terminal_status") not in GOAL_TERMINAL_STATUSES
+        ):
+            continue
+        regrades[goal_id] = {
+            **dict(payload), "record_id": record.get("record_id"),
+        }
+    return regrades
+
+
+def goal_regrade_problems(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    goal_id: str,
+    terminal_status: str,
+    reason: str,
+    regraded_at: str,
+) -> list[str]:
+    """Why a re-grade of ``goal_id`` cannot be appended (empty: it can)."""
+    problems = []
+    if goal_id not in _latest_closed_goal_records(records):
+        problems.append("goal_regrade_goal_not_closed")
+    if terminal_status not in GOAL_TERMINAL_STATUSES:
+        problems.append("goal_regrade_terminal_status_invalid")
+    text = str(reason or "").strip()
+    if not text:
+        problems.append("goal_regrade_reason_required")
+    elif len(text) > MAX_GOAL_REGRADE_REASON_CHARS:
+        problems.append("goal_regrade_reason_too_long")
+    if _aware_time(regraded_at) is None:
+        problems.append("goal_regrade_time_invalid")
+    return problems
+
+
+def append_goal_regrade(
+    journal: Any,
+    *,
+    goal_id: str,
+    terminal_status: str,
+    reason: str,
+    regraded_at: str,
+    agent: str = "sovereign-operator",
+) -> tuple[dict[str, Any] | None, bool]:
+    """Append one ``goal_regrade`` record for a closed goal (N10).
+
+    Append-only: the closing goal_event is never rewritten; summaries read
+    the latest re-grade through ``latest_goal_regrades``. Returns
+    ``(record, created)``; when the goal already reads ``terminal_status``
+    nothing is appended and ``(None, False)`` is returned. Raises
+    ``ValueError`` naming every problem otherwise.
+    """
+    records = journal.read()
+    problems = goal_regrade_problems(
+        records, goal_id=goal_id, terminal_status=terminal_status,
+        reason=reason, regraded_at=regraded_at)
+    if problems:
+        raise ValueError("goal_regrade_invalid:" + ",".join(problems))
+    _index, closed_record_id, closed = _latest_closed_goal_records(
+        records)[goal_id]
+    previous = latest_goal_regrades(records).get(goal_id)
+    current = (previous or closed).get("terminal_status")
+    if current == terminal_status:
+        return None, False
+    sequence = 1 + sum(
+        1 for record in records
+        if record.get("record_type") == GOAL_REGRADE_RECORD_TYPE
+        and isinstance(record.get("payload"), Mapping)
+        and record["payload"].get("goal_id") == goal_id
+    )
+    return journal.append_idempotent(
+        record_id=f"goal-regrade:{goal_id}:{sequence}",
+        record_type=GOAL_REGRADE_RECORD_TYPE,
+        agent=agent,
+        caused_by=(closed_record_id,),
+        payload={
+            "schema_version": GOAL_REGRADE_SCHEMA_VERSION,
+            "goal_id": goal_id,
+            "regrades_record_id": closed_record_id,
+            "from_status": current,
+            "terminal_status": terminal_status,
+            "reason": str(reason).strip(),
+            "regraded_at": regraded_at,
+        },
+    )
+
+
+def closed_goal_states(
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Latest valid closed state per goal, ordered by journal append.
+
+    A goal's latest ``goal_regrade`` (N10) replaces its terminal status;
+    the recorded one stays as ``original_terminal_status`` with the
+    re-grade's ``regrade_record_id``.
+    """
+    regrades = latest_goal_regrades(records)
+    latest: dict[str, tuple[int, dict[str, Any]]] = {}
+    for goal_id, (index, _record_id, payload) in (
+            _latest_closed_goal_records(records).items()):
+        regrade = regrades.get(goal_id)
+        if regrade is not None:
+            payload = {
+                **payload,
+                "terminal_status": regrade["terminal_status"],
+                "original_terminal_status": payload.get("terminal_status"),
+                "regrade_record_id": regrade["record_id"],
+            }
+        latest[goal_id] = (index, payload)
     valid = []
     excluded = {"invalid_terminal_status": 0}
-    for index, payload in sorted(latest.values()):
+    for index, payload in sorted(latest.values(), key=lambda row: row[0]):
         if payload.get("status") != "closed":
             continue
         if payload.get("terminal_status") not in GOAL_TERMINAL_STATUSES:
@@ -890,6 +1102,21 @@ def summarise_goals(
             **goal,
             "status": "closed",
             "terminal_status": payload.get("terminal_status"),
+            "scored_terminal_status": scored_goal_status(payload),
+            **(
+                {"invalidation_declined": payload["invalidation_declined"]}
+                if payload.get("invalidation_declined")
+                else {}
+            ),
+            **(
+                {
+                    "original_terminal_status":
+                        payload.get("original_terminal_status"),
+                    "regrade_record_id": payload["regrade_record_id"],
+                }
+                if payload.get("regrade_record_id")
+                else {}
+            ),
             "created_cycle_id": creation.get("source_cycle_id"),
             "closed_cycle_id": payload.get("source_cycle_id"),
             "closed_at": payload.get("closed_at"),
@@ -919,7 +1146,15 @@ def summarise_goals(
             "are priorities to evaluate, not automatic portfolio actions. "
             "Progress values may improve, stay flat, or regress and do not "
             "close the goal. Closed goals carry a runtime-computed terminal "
-            "status and the host's evidence-linked causal analysis."
+            "status and the host's evidence-linked causal analysis. "
+            "scored_terminal_status reads a goal closed as invalidated at "
+            "or after its own deadline as missed: a missed target is not an "
+            "invalid goal. A goal_regrade record corrects a closed goal "
+            "append-only: terminal_status is then the re-grade and "
+            "original_terminal_status the recorded close. For cycles after "
+            f"{MISS_SCORING_EFFECTIVE_AT} the runtime records such a close "
+            "as missed; invalidate only before the deadline, on independent "
+            "evidence that the goal itself became ungradable or irrelevant."
         ),
     }
 

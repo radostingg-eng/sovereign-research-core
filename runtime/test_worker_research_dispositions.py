@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -5,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .audit_store import AuditJournal
+from .cycle_receipt import build_receipt
 from .host_feedback import parse_reason, write_feedback
 from .research_inbox import research_inbox_summary
 from .run_host_cycle import (
@@ -15,10 +17,12 @@ from .staged_intake import _correction_targets
 from .worker_projection import (
     load_worker_projection,
     persist_worker_projection,
+    worker_projection_id,
 )
 from .worker_research_dispositions import (
     _adopted_lead_digest,
     _projection_sha256,
+    compute_worker_lead_test_status,
     persist_worker_research_dispositions,
     projected_worker_records,
     validate_worker_research_dispositions,
@@ -33,6 +37,7 @@ def worker_record(
     expires_at: str = "2026-09-20T14:00:00Z",
     status: str = "completed",
     question_id: str | None = None,
+    lead_priority: str = "normal",
 ) -> dict:
     value = {
         "schema_version": 1,
@@ -40,6 +45,7 @@ def worker_record(
         "worker_id": f"worker-{record_id.replace(':', '-')}",
         "status": status,
         "origin": "worker_attested",
+        "lead_priority": lead_priority,
         "observed_at": observed_at,
         "expires_at": expires_at,
     }
@@ -117,6 +123,34 @@ def cycle_data(dispositions=None) -> dict:
     return value
 
 
+def receipt_payload(cycle_id: str, *, status: str = "completed") -> dict:
+    return build_receipt(
+        cycle_id=cycle_id,
+        run_id=f"run-{cycle_id}",
+        started_at="2026-09-20T12:00:00Z",
+        completed_at="2026-09-20T12:01:00Z",
+        mode="host_input_replay",
+        snapshot_id=f"{cycle_id}:snapshot",
+        stages=[{
+            "stage_id": "research_director",
+            "agent_id": "host",
+            "status": status,
+            "execution_order": 1,
+            "started_at": "2026-09-20T12:00:00Z",
+            "completed_at": "2026-09-20T12:01:00Z",
+            "tools_used": [],
+        }],
+        tools_used=[],
+        status=status,
+        decision_status="blocked" if status == "blocked" else "wait",
+        blockers=(["blocked"] if status == "blocked" else []),
+        required_stages=["research_director"],
+        self_improvement={"status": "none", "mutation_ids": [], "gates": {}},
+        host={"cognitive_execution_claim": "test"},
+        host_input_schema_version=4,
+    )
+
+
 class WorkerResearchDispositionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(
@@ -156,6 +190,70 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             "rationale": "Independent current-cycle work assessed the lead.",
             "revisit_condition": revisit_condition,
         }
+
+    def accepted_prior_cycle_records(
+        self,
+        *,
+        cycle_id: str = "cycle-prior",
+        disposition: str = "deferred",
+        evidence=None,
+        lead_priority: str = "normal",
+        status: str = "completed",
+    ) -> list[dict]:
+        journal = AuditJournal(self.root / f"{cycle_id}.jsonl")
+        summary = {
+            "items": [{
+                "record_id": "prior-lead",
+                "worker_id": "worker-prior",
+                "lead_priority": lead_priority,
+                "status": "completed",
+                "observed_at": "2026-09-20T11:00:00Z",
+                "target": {"question_id": "q1", "question": "Q?"},
+                "result": {"summary": "Prior lead."},
+            }],
+            "adoption_required_record_ids": ["prior-lead"],
+        }
+        summary["projection_id"] = worker_projection_id(summary)
+        persist_worker_projection(summary, journal)
+        journal.append(
+            record_id=f"worker-research-disposition:{cycle_id}:prior-lead",
+            record_type="worker_research_disposition",
+            agent="sovereign-host",
+            caused_by=(),
+            payload={
+                "schema_version": 1,
+                "cycle_id": cycle_id,
+                "worker_record_id": "prior-lead",
+                "worker_id": "worker-prior",
+                "worker_research_projection_id": summary["projection_id"],
+                "disposition": disposition,
+                "evidence": list(evidence or ()),
+                "rationale": "Prior host verdict.",
+                "revisit_condition": (
+                    "Revisit later." if disposition == "deferred" else None
+                ),
+            },
+        )
+        journal.append(
+            record_id=f"cycle-receipt:{cycle_id}",
+            record_type="cycle_receipt",
+            agent="sovereign-host",
+            caused_by=(),
+            payload=receipt_payload(cycle_id, status=status),
+        )
+        journal.append(
+            record_id=f"cycle-finalization:{cycle_id}",
+            record_type="cycle_finalization",
+            agent="sovereign-host",
+            caused_by=(f"cycle-receipt:{cycle_id}",),
+            payload={
+                "schema_version": 1,
+                "cycle_id": cycle_id,
+                "input": {"canonical_sha256": "a" * 64},
+                "receipt": {"record_id": f"cycle-receipt:{cycle_id}"},
+            },
+        )
+        return journal.read()
 
     def test_projection_uses_source_time_and_excludes_non_leads(self):
         self.write_record(worker_record(
@@ -203,6 +301,7 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             self.disposition(row["record_id"], disposition="rejected")
             for row in projected
         ]
+        rows[0]["evidence"] = ["stage:research_director"]
 
         self.assertEqual(
             validate_worker_research_dispositions(
@@ -588,7 +687,11 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             "lead-one",
             observed_at="2026-09-20T11:00:00Z",
         ))
-        rows = [self.disposition("lead-one", disposition="rejected")]
+        rows = [self.disposition(
+            "lead-one",
+            disposition="rejected",
+            evidence=["stage:research_director"],
+        )]
         data = cycle_data(rows)
         data["opportunity_updates"] = [{
             "event_id": "same-text-coincidence",
@@ -645,16 +748,114 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             journal.read()[-1]["payload"],
         )
 
+    def test_a_disposition_outside_the_projection_is_skipped_not_fatal(self):
+        """etfreview3 (2026-10-28) disposed a worker record that had rolled
+        out of the bound projection; persisting raised KeyError, the cycle
+        stayed incomplete and integrity blocked every publication."""
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one"), self.disposition("lead-gone")]
+        data = cycle_data(rows)
+        self.assertIn(
+            "worker_research_disposition_unexpected:lead-gone",
+            validate_worker_research_dispositions(
+                rows, data=data, profile_root=self.root),
+        )
+        journal = AuditJournal(
+            self.root / "audit" / "2026" / "09-20.jsonl"
+        )
+        stage_id = "cycle-stage:cycle-worker-adoption:research_director"
+        journal.append(
+            record_id=stage_id,
+            record_type="cycle_stage",
+            agent="sovereign-host",
+            payload={
+                "cycle_id": "cycle-worker-adoption",
+                "stage_id": "research_director",
+            },
+        )
+        receipt = {
+            "cycle_id": "cycle-worker-adoption",
+            "host_input_schema_version": 4,
+            "evidence_completeness": "partial",
+            "self_improvement": {},
+        }
+        journal.append(
+            record_id="cycle-receipt:cycle-worker-adoption",
+            record_type="cycle_receipt",
+            agent="sovereign-host",
+            caused_by=(stage_id,),
+            payload=receipt,
+        )
+
+        self.assertEqual(
+            persist_worker_research_dispositions(
+                data, journal, receipt, profile_root=self.root),
+            1,
+        )
+        ids = [record["record_id"] for record in journal.read()]
+        self.assertIn(
+            "worker-research-disposition:cycle-worker-adoption:lead-one", ids)
+        self.assertNotIn(
+            "worker-research-disposition:cycle-worker-adoption:lead-gone", ids)
+
+    def test_finalization_skips_a_disposition_outside_the_bound_projection(self):
+        """etfreview3 (2026-10-28): after the persister skipped the
+        rolled-off row, finalization still required its record and the
+        cycle never finalized."""
+        journal = AuditJournal(self.root / "audit" / "projection.jsonl")
+        summary = {
+            "items": [{
+                "record_id": "lead-kept",
+                "worker_id": "worker-a",
+                "lead_priority": "normal",
+                "status": "completed",
+                "observed_at": "2026-09-20T11:00:00Z",
+                "target": {"question_id": "q1", "question": "Q?"},
+                "result": {"summary": "A lead."},
+            }],
+            "adoption_required_record_ids": ["lead-kept"],
+        }
+        summary["projection_id"] = worker_projection_id(summary)
+        persist_worker_projection(summary, journal)
+        rows = [self.disposition("lead-kept"), self.disposition("lead-gone")]
+        data = {**cycle_data(rows),
+                "worker_research_projection_id": summary["projection_id"]}
+        receipt = {"cycle_id": "cycle-x", "host_input_schema_version": 4}
+
+        with_journal = required_finalization_record_types(
+            data, receipt, journal.read())
+        self.assertIn(
+            "worker-research-disposition:cycle-x:lead-kept", with_journal)
+        self.assertNotIn(
+            "worker-research-disposition:cycle-x:lead-gone", with_journal)
+        self.assertIn(
+            "worker-research-disposition:cycle-x:lead-gone",
+            required_finalization_record_types(data, receipt))
+
     def test_deferred_lead_does_not_persist_worker_content(self):
         self.write_record(worker_record(
             "lead-one",
             observed_at="2026-09-20T11:00:00Z",
         ))
-        rows = [self.disposition(
-            "lead-one",
-            disposition="deferred",
-            revisit_condition="Revisit after the next filing.",
-        )]
+        self.write_record(worker_record(
+            "lead-two",
+            observed_at="2026-09-20T11:01:00Z",
+        ))
+        rows = [
+            self.disposition(
+                "lead-one",
+                disposition="deferred",
+                revisit_condition="Revisit after the next filing.",
+            ),
+            self.disposition(
+                "lead-two",
+                disposition="rejected",
+                evidence=["stage:research_director"],
+            ),
+        ]
         data = cycle_data(rows)
         journal = AuditJournal(
             self.root / "audit" / "2026" / "09-20.jsonl"
@@ -690,10 +891,13 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             profile_root=self.root,
         )
 
-        self.assertNotIn(
-            "adopted_lead",
-            journal.read()[-1]["payload"],
+        deferred_record = next(
+            record
+            for record in journal.read()
+            if record.get("record_type") == "worker_research_disposition"
+            and record["payload"]["worker_record_id"] == "lead-one"
         )
+        self.assertNotIn("adopted_lead", deferred_record["payload"])
 
     def test_carried_question_is_not_misattributed_to_new_worker(self):
         self.write_record(worker_record(
@@ -1173,7 +1377,11 @@ class WorkerResearchDispositionTests(unittest.TestCase):
             now=datetime(2026, 9, 20, 12, tzinfo=timezone.utc),
         )
         projection_id = persist_worker_projection(summary, journal)
-        rows = [self.disposition("shown", disposition="rejected")]
+        rows = [self.disposition(
+            "shown",
+            disposition="rejected",
+            evidence=["stage:research_director"],
+        )]
         data = cycle_data(rows)
         self.assertEqual(
             validate_worker_research_dispositions(
@@ -1216,6 +1424,275 @@ class WorkerResearchDispositionTests(unittest.TestCase):
                 (target["json_pointer"], target["required_state"]),
                 ("/worker_research_projection_id", "non_empty_string"),
             )
+
+    def test_bootstrap_allows_one_unverified_worker_skip(self):
+        for record_id in ("lead-one", "lead-two"):
+            self.write_record(worker_record(
+                record_id,
+                observed_at="2026-09-20T11:00:00Z",
+            ))
+        rows = [
+            self.disposition("lead-one", disposition="rejected"),
+            self.disposition("lead-two", disposition="rejected"),
+        ]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+            ),
+            [],
+        )
+
+    def test_second_skip_after_accepted_projection_cycle_is_refused(self):
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="deferred",
+                                 revisit_condition="Revisit later.")]
+
+        errors = validate_worker_research_dispositions(
+            rows,
+            data=cycle_data(rows),
+            profile_root=self.root,
+            records=self.accepted_prior_cycle_records(),
+        )
+
+        self.assertEqual(
+            errors,
+            ["worker_research_test_required:consecutive_skip"],
+        )
+
+    def test_prior_tested_cycle_allows_one_skip(self):
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="deferred",
+                                 revisit_condition="Revisit later.")]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+                records=self.accepted_prior_cycle_records(
+                    disposition="rejected",
+                    evidence=["stage:research_director"],
+                ),
+            ),
+            [],
+        )
+
+    def test_refused_retry_does_not_count_as_prior_projection_cycle(self):
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="deferred",
+                                 revisit_condition="Revisit later.")]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+                records=self.accepted_prior_cycle_records(status="failed"),
+            ),
+            [],
+        )
+
+    def test_zero_projection_prior_cycle_is_neutral(self):
+        records = self.accepted_prior_cycle_records()
+        records = [
+            record for record in records
+            if record.get("record_type") != "worker_research_disposition"
+        ]
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="deferred",
+                                 revisit_condition="Revisit later.")]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+                records=records,
+            ),
+            [],
+        )
+
+    def test_unreadable_history_fails_closed_to_test_due(self):
+        records = copy.deepcopy(self.accepted_prior_cycle_records())
+        for record in records:
+            if record.get("record_type") == "worker_research_projection":
+                record["payload"]["items"][0]["record_id"] = "corrupt"
+                break
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="deferred",
+                                 revisit_condition="Revisit later.")]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+                records=records,
+            ),
+            ["worker_research_test_required:consecutive_skip"],
+        )
+
+    def test_noncompleted_primary_is_not_an_eligible_primary_test(self):
+        projected = [
+            {
+                "record_id": "errored-primary",
+                "status": "configuration_error",
+                "lead_priority": "primary",
+            },
+            {
+                "record_id": "completed-normal",
+                "status": "completed",
+                "lead_priority": "normal",
+            },
+        ]
+
+        status = compute_worker_lead_test_status(
+            records=[],
+            projected=projected,
+        )
+
+        self.assertEqual(status["primary_record_ids"], [])
+
+    def test_primary_required_when_test_due(self):
+        self.write_record(worker_record(
+            "primary-lead",
+            observed_at="2026-09-20T11:01:00Z",
+            lead_priority="primary",
+        ))
+        self.write_record(worker_record(
+            "normal-lead",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [
+            self.disposition("primary-lead", disposition="deferred",
+                             revisit_condition="Revisit later."),
+            self.disposition("normal-lead", disposition="rejected",
+                             evidence=["stage:research_director"]),
+        ]
+
+        errors = validate_worker_research_dispositions(
+            rows,
+            data=cycle_data(rows),
+            profile_root=self.root,
+            records=self.accepted_prior_cycle_records(),
+        )
+
+        self.assertEqual(errors, ["worker_research_test_required:primary"])
+
+    def test_primary_evidence_satisfies_due_cycle(self):
+        self.write_record(worker_record(
+            "primary-lead",
+            observed_at="2026-09-20T11:01:00Z",
+            lead_priority="primary",
+        ))
+        rows = [
+            self.disposition("primary-lead", disposition="rejected",
+                             evidence=["stage:research_director"]),
+        ]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+                records=self.accepted_prior_cycle_records(),
+            ),
+            [],
+        )
+
+    def test_rejected_row_with_current_evidence_counts_as_tested(self):
+        for record_id in ("lead-one", "lead-two"):
+            self.write_record(worker_record(
+                record_id,
+                observed_at="2026-09-20T11:00:00Z",
+            ))
+        rows = [
+            self.disposition(
+                "lead-one",
+                disposition="rejected",
+                evidence=["stage:research_director"],
+            ),
+            self.disposition("lead-two", disposition="rejected"),
+        ]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+            ),
+            [],
+        )
+
+    def test_used_as_lead_with_evidence_counts_as_tested(self):
+        self.write_record(worker_record(
+            "lead-one",
+            observed_at="2026-09-20T11:00:00Z",
+        ))
+        rows = [self.disposition("lead-one", disposition="used_as_lead")]
+
+        self.assertEqual(
+            validate_worker_research_dispositions(
+                rows,
+                data=cycle_data(rows),
+                profile_root=self.root,
+            ),
+            [],
+        )
+
+    def test_stale_evidence_ref_does_not_satisfy_the_test_requirement(self):
+        for record_id in ("lead-one", "lead-two"):
+            self.write_record(worker_record(
+                record_id,
+                observed_at="2026-09-20T11:00:00Z",
+            ))
+        rows = [
+            self.disposition(
+                "lead-one",
+                disposition="rejected",
+                evidence=["finding:not-a-current-finding"],
+            ),
+            self.disposition("lead-two", disposition="rejected"),
+        ]
+
+        errors = validate_worker_research_dispositions(
+            rows,
+            data=cycle_data(rows),
+            profile_root=self.root,
+        )
+
+        self.assertNotIn("worker_research_test_required", errors)
+        self.assertIn(
+            "worker_research_disposition_invalid:0:evidence_ref:0",
+            errors,
+        )
+
+    def test_empty_projection_still_passes_with_empty_list(self):
+        errors = validate_worker_research_dispositions(
+            [],
+            data=cycle_data([]),
+            profile_root=self.root,
+        )
+
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

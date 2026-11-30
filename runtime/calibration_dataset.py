@@ -5,8 +5,18 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any, Mapping, Sequence
 
-from .forecast_outcomes import forecast_outcome_summary
-from .forecasts import forecast_ledger_summary
+from .forecast_outcomes import (
+    HOST_MEASURED_STRATUM,
+    SEC_XBRL_RESOLVER_STRATUM,
+    calibration_forecast_outcomes,
+    forecast_outcome_summary,
+)
+from .forecast_skill import (
+    clustered_calibration,
+    scored_forecasts,
+    skill_vs_frozen_base_rate,
+)
+from .forecasts import forecast_ledger_summary, resolver_owned
 from .integrity import order_chain
 
 MAX_CALIBRATION_ROWS = 12
@@ -70,9 +80,8 @@ def _forecast_rows(
     records: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     outcomes = {
-        _text(record["payload"].get("forecast_id")): record["payload"]
-        for record in _ordered_records(records, "forecast_outcome")
-        if _text(record["payload"].get("forecast_id"))
+        _text(payload.get("forecast_id")): payload
+        for payload in calibration_forecast_outcomes(records)
     }
     reconciliations = _active_reconciliations(records)
     by_recommendation: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -105,6 +114,14 @@ def _forecast_rows(
         ledger_row = ledger_by_id.get(forecast_id, {})
         rows.append({
             "forecast_id": forecast_id,
+            # Resolver-scored SEC facts and host-measured connector
+            # observations are different measurement processes; every
+            # aggregate below groups by this field instead of pooling.
+            "stratum": (
+                SEC_XBRL_RESOLVER_STRATUM
+                if resolver_owned(forecast)
+                else HOST_MEASURED_STRATUM
+            ),
             "opportunity_id": forecast.get("opportunity_id"),
             "recommendation_id": recommendation_id,
             "decision_status": decision.get("status"),
@@ -130,6 +147,11 @@ def _forecast_rows(
                 if isinstance(outcome, Mapping)
                 else None
             ),
+            **(
+                {"event_at": outcome["event_at"]}
+                if isinstance(outcome, Mapping) and "event_at" in outcome
+                else {}
+            ),
             "delta_from_baseline": (
                 outcome.get("delta_from_baseline")
                 if isinstance(outcome, Mapping)
@@ -146,12 +168,16 @@ def _forecast_rows(
     return rows
 
 
-def _directional_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _directional_metrics(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    include_invalidated: bool = False,
+) -> dict[str, Any]:
     measured = [
         row for row in rows
         if row.get("expectation_kind") == "direction"
         and row.get("resolved_outcome") in {0, 1}
-        and row.get("invalidated") is not True
+        and (include_invalidated or row.get("invalidated") is not True)
     ]
     recommended = [
         row for row in measured
@@ -167,6 +193,12 @@ def _directional_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         row for row in recommended
         if row.get("reconciliation_status") == "rejected"
     ]
+    invalidated_rows = sum(
+        1 for row in rows
+        if row.get("expectation_kind") == "direction"
+        and row.get("resolved_outcome") in {0, 1}
+        and row.get("invalidated") is True
+    )
     return {
         "recommended_direction_forecast_true_rate": _ratio(
             sum(row["resolved_outcome"] == 1 for row in recommended),
@@ -190,17 +222,24 @@ def _directional_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             sum(row["resolved_outcome"] == 0 for row in rejected),
             len(rejected),
         ),
-        "invalidated_direction_rows_excluded": sum(
-            1 for row in rows
-            if row.get("expectation_kind") == "direction"
-            and row.get("resolved_outcome") in {0, 1}
-            and row.get("invalidated") is True
+        **(
+            {
+                "invalidated_direction_rows_included": invalidated_rows,
+                "what_this_means": (
+                    "The same rates with invalidated measured outcomes "
+                    "counted, so an invalidation cannot hide an adverse "
+                    "outcome. directional_decision_metrics keeps excluding "
+                    "them."
+                ),
+            }
+            if include_invalidated
+            else {"invalidated_direction_rows_excluded": invalidated_rows}
         ),
     }
 
 
 def _timing_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
     for row in rows:
         delta = row.get("delta_from_baseline")
         if (
@@ -212,6 +251,7 @@ def _timing_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             _text(row.get("unit")),
             _text(row.get("expectation_kind")),
             _text(row.get("direction")) or "none",
+            _text(row.get("stratum")) or HOST_MEASURED_STRATUM,
         )
         groups[key].append(float(delta))
     return [
@@ -219,6 +259,7 @@ def _timing_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "unit": key[0],
             "expectation_kind": key[1],
             "direction": key[2],
+            "stratum": key[3],
             "n": len(values),
             "mean_delta_from_baseline": sum(values) / len(values),
         }
@@ -301,12 +342,23 @@ def empirical_calibration_summary(
         for row in rows
         if not row["reconciliation_ids"]
     ]
+    host_rows = [
+        row for row in rows if row["stratum"] == HOST_MEASURED_STRATUM
+    ]
+    resolver_rows = [
+        row for row in rows if row["stratum"] == SEC_XBRL_RESOLVER_STRATUM
+    ]
+    outcome_summary = forecast_outcome_summary(records)
+    scored = scored_forecasts(records)
     unresolved = {
         "open_forecasts": sum(
             row["measurement_status"] == "open" for row in rows
         ),
         "overdue_forecasts": sum(
             row["measurement_status"] == "overdue" for row in rows
+        ),
+        "unresolvable_forecasts": sum(
+            row["measurement_status"] == "unresolvable" for row in rows
         ),
         "measured_invalidated_forecasts": sum(
             row.get("resolved_outcome") in {0, 1}
@@ -324,10 +376,23 @@ def empirical_calibration_summary(
         "exact_forecast_reconciliation_matches": sum(
             bool(row["reconciliation_ids"]) for row in rows
         ),
-        "forecast_outcome_calibration": forecast_outcome_summary(records)[
-            "calibration"
+        "forecast_outcome_calibration": outcome_summary["calibration"],
+        "resolver_forecast_outcome_calibration": outcome_summary[
+            "resolver_calibration"
         ],
-        "directional_decision_metrics": _directional_metrics(rows),
+        "directional_decision_metrics": _directional_metrics(host_rows),
+        "resolver_directional_decision_metrics": _directional_metrics(
+            resolver_rows
+        ),
+        "directional_including_invalidated": _directional_metrics(
+            host_rows, include_invalidated=True,
+        ),
+        "resolver_directional_including_invalidated": _directional_metrics(
+            resolver_rows, include_invalidated=True,
+        ),
+        # Slice 3 fields. Every pre-existing field stays byte-identical.
+        "skill_vs_frozen_base_rate": skill_vs_frozen_base_rate(scored),
+        "clustered": clustered_calibration(scored),
         "timing_groups": _timing_groups(rows),
         "implementation": _implementation_summary(records),
         "unresolved": unresolved,
@@ -341,7 +406,8 @@ def empirical_calibration_summary(
         "what_this_means": (
             "Descriptive empirical joins only. Probability calibration reuses "
             "persisted forecast outcomes. Direction and range claims are not "
-            "pooled. Operator reconciliations join only by exact recommendation "
+            "pooled, and neither are host-measured and Mac SEC XBRL resolver "
+            "strata. Operator reconciliations join only by exact recommendation "
             "cycle; unmatched records remain visible. Forecast truth is not "
             "fill, slippage, P&L, or an operator quality verdict."
         ),

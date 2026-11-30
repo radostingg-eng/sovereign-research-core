@@ -64,8 +64,21 @@ def _ordered_records(
     ]
 
 
+def _decision_stage_persisted(
+    records: Sequence[Mapping[str, Any]],
+    cycle_id: str,
+) -> bool:
+    decision_record_id = f"cycle-stage:{cycle_id}:decision"
+    return any(
+        record.get("record_id") == decision_record_id
+        and record.get("record_type") == "cycle_stage"
+        for record in records
+    )
+
+
 def _current_evidence_anchors(
     data: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     cycle_id = _text(data.get("cycle_id"))
     anchors = {
@@ -74,7 +87,16 @@ def _current_evidence_anchors(
         if isinstance(row, Mapping)
         and (stage_id := _text(row.get("stage_id")))
     }
-    decision_anchor = f"cycle-stage:{cycle_id}:decision"
+    # A blocked cycle can end before its decision stage ever runs, so
+    # "cycle-stage:<cycle>:decision" is never persisted (#416). Fall back to
+    # the cycle receipt, which is always persisted before this is computed
+    # (see run_host_cycle.run_one), rather than anchoring to a record that
+    # does not exist.
+    decision_anchor = (
+        f"cycle-stage:{cycle_id}:decision"
+        if _decision_stage_persisted(records, cycle_id)
+        else f"cycle-receipt:{cycle_id}"
+    )
     anchors.update({
         f"finding:{finding_id}": decision_anchor
         for row in data.get("findings") or ()
@@ -537,7 +559,7 @@ def validate_instruction_reconciliations(
         return ["instruction_reconciliations_must_be_a_list"]
     if len(rows) > MAX_RECONCILIATIONS_PER_CYCLE:
         return ["instruction_reconciliations_too_many"]
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     cycle_as_of = _aware_timestamp(effective_as_of(data))
     known, active_by_proposal, superseded = _known_reconciliations(records)
     seen_ids = set()
@@ -815,7 +837,7 @@ def _payload(
         records,
         recommendation_id,
     )
-    anchors = _current_evidence_anchors(data)
+    anchors = _current_evidence_anchors(data, records)
     evidence = [_text(ref) for ref in row.get("evidence") or ()]
     proposal_source = (
         "recovery_restatement"
@@ -1041,25 +1063,72 @@ def backfill_instruction_reconciliations(
     return added
 
 
+# A reconciliation that reached one of these ended its instruction epoch.
+ENDED_STATUSES = frozenset({"deleted_saved_only", "rejected", "expired"})
+
+
+def _ended(row: Mapping[str, Any]) -> bool:
+    return (_text(row.get("status")) in ENDED_STATUSES
+            or _text(row.get("execution_state")) == "executed")
+
+
+def _epochs_by_id(records: Sequence[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Every IBKR instruction epoch the journal knows per id, oldest first
+    (decision_cards.staged_instructions: a verified create or an accepted
+    saved-instruction read). IBKR reuses ids; empty when it cannot be
+    derived, so nothing is closed by guess."""
+    from .book_events import instruction_epoch
+    from .decision_cards import staged_instructions
+
+    try:
+        rows = staged_instructions(records)
+    except Exception:  # noqa: BLE001 - the summary stands without epochs
+        return {}
+    out: dict[str, list[str]] = {}
+    for row in rows:
+        epoch = instruction_epoch(row.get("creation_time"))
+        known = out.setdefault(_text(row.get("instruction_id")), [])
+        if epoch and epoch not in known:
+            known.append(epoch)
+    return {key: sorted(value) for key, value in out.items()}
+
+
 def instruction_reconciliation_summary(
     records: Sequence[Mapping[str, Any]],
     *,
     limit: int = 12,
 ) -> dict[str, Any]:
+    from .book_events import instruction_epoch
+
     rows = _ordered_records(records, "instruction_reconciliation")
     superseded = {
         _text(row["payload"].get("supersedes_reconciliation_id"))
         for row in rows
         if _text(row["payload"].get("supersedes_reconciliation_id"))
     }
-    active = [
+    standing = [
         row["payload"] for row in rows
         if _text(row["payload"].get("reconciliation_id")) not in superseded
     ]
+    # IBKR reuses instruction ids: a reconciliation of an earlier epoch
+    # that ended (deleted, rejected, expired or executed) is closed once
+    # the id has a later epoch; it never stands for the later instruction.
+    epochs = _epochs_by_id(records) if standing else {}
+    active, closed = [], []
+    for row in standing:
+        epoch = instruction_epoch(row.get("instruction_created_at"))
+        later = [other for other in epochs.get(
+            _text(row.get("instruction_id")), ()) if epoch and other > epoch]
+        row = {**row, "instruction_epoch": epoch}
+        if later and _ended(row):
+            closed.append({**row, "current_epoch": later[-1]})
+        else:
+            active.append(row)
     items = [{
         "reconciliation_id": row.get("reconciliation_id"),
         "recommendation_id": row.get("recommendation_id"),
         "instruction_id": row.get("instruction_id"),
+        "instruction_epoch": row.get("instruction_epoch"),
         "proposal_record_id": row.get("proposal_record_id"),
         "proposal_provenance": row.get("proposal_provenance"),
         "status": row.get("status"),
@@ -1089,12 +1158,25 @@ def instruction_reconciliation_summary(
         "counts_by_status": dict(sorted(counts.items())),
         "items": shown,
         "not_shown": max(0, len(items) - len(shown)),
+        "closed_earlier_epochs": [{
+            "reconciliation_id": row.get("reconciliation_id"),
+            "instruction_id": row.get("instruction_id"),
+            "instruction_epoch": row.get("instruction_epoch"),
+            "status": row.get("status"),
+            "current_epoch": row["current_epoch"],
+        } for row in reversed(closed)][:limit],
         "what_this_means": (
             "Explicit operator observations reconciled against current saved "
             "instructions, account orders and trades. accepted_modified is "
             "derived from frozen proposal versus submitted terms. "
             "live_order_deleted stays unknown without explicit live-order "
             "deletion evidence; connector and operator claims remain "
-            "correctable through visible supersession."
+            "correctable through visible supersession. IBKR reuses "
+            "instruction ids: instruction_epoch is the reconciled "
+            "instruction's IBKR creation time, and a reconciliation of an "
+            "earlier epoch that ended (deleted, rejected, expired or "
+            "executed) is closed once the id has a later epoch "
+            "(closed_earlier_epochs, with the id's current_epoch); it says "
+            "nothing about the later instruction and is not open."
         ),
     }

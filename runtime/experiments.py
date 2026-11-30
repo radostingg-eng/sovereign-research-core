@@ -19,7 +19,12 @@ class ExperimentDecision:
 
 
 def _finite(values: Sequence[float]) -> bool:
-    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+    return all(
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(v)
+        for v in values
+    )
 
 
 def evaluate_variant(*, baseline: Sequence[float], variant: Sequence[float], baseline_counter: Sequence[float] | None = None, variant_counter: Sequence[float] | None = None, min_samples: int = 30, min_primary_delta: float = 0.0, max_counter_regression: float = 0.0, require_counter_metric: bool = True) -> ExperimentDecision:

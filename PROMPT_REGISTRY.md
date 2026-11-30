@@ -14,7 +14,19 @@ Purpose: the host's permanent standing instruction. One valid cycle input commit
 
 Full text: [`prompts/host-standing-schedule.md`](prompts/host-standing-schedule.md)
 
-Required sequence: read FEEDBACK.json -> use accepted-cycle deltas -> source-backed EU/US market sessions -> fresh IBKR snapshot -> research rows with their own tool_calls -> decision or complete experiment contract -> commit a new file -> concise cycle delta and conditional morning brief -> stop.
+Since 2026-10-26 (#416) the working instruction is
+[`prompts/host-task.md`](prompts/host-task.md); this file is its Part B
+reference (sections B1 to B9 plus Never): IBKR reads, the order-instruction
+contract, the candidate fields host-task.md leaves out, and how to read
+FEEDBACK history. The report template, debug block, promotion/relay polling
+and mandatory refusal recovery were removed because host-task.md replaced
+them.
+
+Required sequence (host-task.md): read the work order -> fresh IBKR reads and
+market sessions via the strict-core helpers -> chosen research step ->
+decision, and when recommended, a staged and verified IBKR instruction ->
+one staging write and one read-back -> short chat reply ending with
+INSTRUCTIONS FOR YOU -> stop.
 
 Adoption state: issued 2026-09-16. Encodes the three failures that cost real cycles (malformed JSON, bare-date as_of, drifted field names). Rollback: none needed; superseding it means editing this file.
 

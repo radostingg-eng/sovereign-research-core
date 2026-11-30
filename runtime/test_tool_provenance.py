@@ -1,7 +1,7 @@
 import math
 import copy
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from .tool_provenance import (
@@ -675,6 +675,30 @@ class ToolProvenanceTests(unittest.TestCase):
             ),
         )
 
+    def test_v4_observation_may_equal_cycle_as_of_before_validation_now(self):
+        cycle_as_of = datetime(2026, 9, 18, 19, 0, tzinfo=timezone.utc)
+        call = self.v4_call()
+        call["provenance"]["observed_at"] = cycle_as_of.isoformat()
+        accepted = validate_tool_call_provenance(
+            call,
+            cycle_as_of=cycle_as_of.isoformat(),
+            schema_version=4,
+            validation_now=cycle_as_of - timedelta(seconds=97),
+        )
+        self.assertNotIn("observed_at_in_future", accepted)
+
+        future = self.v4_call()
+        future["provenance"]["observed_at"] = (
+            cycle_as_of + timedelta(minutes=10)
+        ).isoformat()
+        refused = validate_tool_call_provenance(
+            future,
+            cycle_as_of=cycle_as_of.isoformat(),
+            schema_version=4,
+            validation_now=cycle_as_of - timedelta(seconds=97),
+        )
+        self.assertIn("observed_at_in_future", refused)
+
     def test_v4_web_metadata_is_explicit_and_rejects_secrets(self):
         call = self.v4_call()
         call["provenance"]["source_refs"] = [{
@@ -915,3 +939,46 @@ class ToolProvenanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FocusedResearchProvenanceTests(unittest.TestCase):
+    """qqqq3 (2026-10-21): focused host work persisted research calls with a
+    null specialist_stage_id and the feedback reader crashed on it."""
+
+    @staticmethod
+    def _real_index():
+        from pathlib import Path
+        from .integrity import load_journal_records
+        from .tool_provenance import _validate_index_payload
+
+        for record in reversed(load_journal_records()):
+            if record.get("record_type") != "tool_provenance":
+                continue
+            payload = copy.deepcopy(record["payload"])
+            try:
+                _validate_index_payload(payload)
+            except ValueError:
+                continue
+            calls = payload["calls"]
+            if any(c.get("scope") == "research" for c in calls) and any(
+                c.get("scope") == "evidence" for c in calls
+            ):
+                return payload
+        raise unittest.SkipTest("no suitable index in journal")
+
+    def test_null_specialist_allowed_only_for_research_calls(self):
+        from .tool_provenance import _validate_index_payload
+
+        payload = self._real_index()
+        research = next(
+            c for c in payload["calls"] if c["scope"] == "research"
+        )
+        research["specialist_stage_id"] = None
+        _validate_index_payload(payload)
+
+        evidence = next(
+            c for c in payload["calls"] if c["scope"] == "evidence"
+        )
+        evidence["specialist_stage_id"] = None
+        with self.assertRaises(ValueError):
+            _validate_index_payload(payload)
